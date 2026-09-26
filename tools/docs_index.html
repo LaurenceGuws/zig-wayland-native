@@ -19,7 +19,8 @@ SPDX-License-Identifier: MIT
 <h1>zig-wayland-native</h1>
 <p>A Wayland client written in Zig, with no libwayland. The documentation is
 generated from the doc comments, one bundle per module; each module depends
-only on the one above it.</p>
+only on the one above it, and <code>present</code> is built against a
+consumer's own bindings.</p>
 <dl>
   <dt><a href="scanner/">scanner</a></dt>
   <dd>Reads Wayland protocol XML and writes Zig bindings for it. Depends on zxml.</dd>
@@ -29,6 +30,10 @@ only on the one above it.</p>
   <dt><a href="client/">client</a></dt>
   <dd>The socket: connecting, sending and receiving with file descriptors, and
   dispatching events to listeners. Depends on <code>protocol</code>; Linux only.</dd>
+  <dt><a href="present/">present</a></dt>
+  <dd>Buffers in shared memory and a presenter that puts them on a surface at
+  the compositor's pace. Depends on <code>client</code> and the generated
+  bindings; Linux only.</dd>
 </dl>
 </body>
 </html>

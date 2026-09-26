@@ -70,6 +70,45 @@ fn generate(
     });
 }
 
+/// The `present` module -- buffers in shared memory and a presenter for a
+/// `wl_surface` -- wired to `protocols`, the bindings `addProtocols` made.
+/// It has to be wired to the consumer's bindings rather than making its own,
+/// or its `wl.Buffer` and `wl.Surface` would be different types from the
+/// consumer's. It takes the target and optimize mode `protocols` was given.
+///
+/// ```zig
+/// const present = wayland.addPresent(b, wayland_dep, protocols);
+/// exe.root_module.addImport("wayland-present", present);
+/// ```
+pub fn addPresent(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module) *std.Build.Module {
+    return presentModule(
+        b,
+        wayland_dep.path("src/present/root.zig"),
+        wayland_dep.module("protocol"),
+        wayland_dep.module("client"),
+        protocols,
+    );
+}
+
+fn presentModule(
+    b: *std.Build,
+    root: std.Build.LazyPath,
+    protocol: *std.Build.Module,
+    client: *std.Build.Module,
+    protocols: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = root,
+        .target = protocols.resolved_target,
+        .optimize = protocols.optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "client", .module = client },
+            .{ .name = "wayland-protocols", .module = protocols },
+        },
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -84,7 +123,9 @@ pub fn build(b: *std.Build) void {
     //
     // Three, each depending only on the one before: the scanner knows XML and
     // nothing about the wire; `protocol` knows the wire and nothing about
-    // sockets; `client` knows sockets and hands the wire to `protocol`.
+    // sockets; `client` knows sockets and hands the wire to `protocol`. A
+    // fourth, `present`, is built against whichever generated bindings it is
+    // given; see `addPresent`.
 
     const scanner = b.addModule("scanner", .{
         .root_source_file = b.path("src/scanner/root.zig"),
@@ -132,13 +173,14 @@ pub fn build(b: *std.Build) void {
         wayland_protocols.path("stable/xdg-shell/xdg-shell.xml"),
     };
     const bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
+    const present = presentModule(b, b.path("src/present/root.zig"), protocol, client, bindings);
 
     // -- tests ---------------------------------------------------------------
 
     const test_step = b.step("test", "Run tests");
     const check_step = b.step("check", "Compile everything without running it");
 
-    for ([_]*std.Build.Module{ scanner, protocol, client }) |module| {
+    for ([_]*std.Build.Module{ scanner, protocol, client, present }) |module| {
         const t = b.addTest(.{ .root_module = module });
         test_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
@@ -169,6 +211,20 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(client_tests).step);
 
+    // Presentation, with the same fake compositor.
+    const present_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/present.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "client", .module = client },
+            .{ .name = "present", .module = present },
+            .{ .name = "wayland-protocols", .module = bindings },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(present_tests).step);
+
     // The generated bindings carry a test that analyses every declaration in
     // them, which runs when they are a test's root module. For the default
     // set, and for every protocol in the wayland-protocols release at once,
@@ -196,6 +252,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "protocol", .module = protocol },
                     .{ .name = "client", .module = client },
+                    .{ .name = "present", .module = present },
                     .{ .name = "wayland-protocols", .module = bindings },
                 },
             }),
@@ -221,6 +278,7 @@ pub fn build(b: *std.Build) void {
         .{ "scanner", scanner },
         .{ "protocol", protocol },
         .{ "client", client },
+        .{ "present", present },
     }) |entry| {
         const name, const module = entry;
         const library = b.addLibrary(.{ .name = name, .root_module = module });

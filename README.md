@@ -19,13 +19,14 @@ where most of the explanation lives, and is published from `main`.
 ## Modules
 
 The package is named `wayland` and exports three modules, each depending only
-on the one before it.
+on the one before it, and builds a fourth against the consumer's bindings.
 
 | Module | Depends on | What it does |
 | --- | --- | --- |
 | `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
 | `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
 | `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
+| `present` | `client` and the consumer's bindings | Buffers in shared memory that are never handed out while the compositor holds them, and a presenter that puts them on a `wl_surface` at the pace of its frame callbacks. Linux only |
 
 The bindings the scanner generates are a fourth module, built in the
 consumer's own build, which imports only `protocol`. Each interface becomes a
@@ -61,6 +62,14 @@ exe.root_module.addImport("wayland-protocols", protocols);
 exe.root_module.addImport("wayland-client", wayland_dep.module("client"));
 ```
 
+and, to draw into shared memory and present it, `addPresent` builds the
+`present` module against those same bindings, so that its `wl.Buffer` and
+`wl.Surface` are the consumer's types rather than a copy of them:
+
+```zig
+exe.root_module.addImport("wayland-present", wayland.addPresent(b, wayland_dep, protocols));
+```
+
 and then:
 
 ```zig
@@ -86,12 +95,52 @@ fn onRegistryEvent(_: void, _: *Connection, _: wl.Registry, event: wl.Registry.E
 ```
 
 `examples/globals.zig` is that, and `examples/window.zig` puts an
-`xdg_toplevel` on the screen with a gradient drawn into a `wl_shm` buffer:
+`xdg_toplevel` on the screen with a moving gradient, drawn by the CPU into
+buffers from the `present` module:
 
 ```console
 $ zig build run-globals
 $ zig build run-window
 ```
+
+### Presenting frames
+
+`present` does not care what drew the pixels. A CPU renderer draws straight
+into the mapped memory; a GPU renderer that renders off-screen and reads back
+copies what it read. The loop is:
+
+```zig
+const shm = try present.Shm.create(gpa, &conn, wl_shm);
+try conn.roundtrip(); // wl_shm announces its formats
+const pool = try present.BufferPool.create(gpa, &conn, shm, .{});
+const presenter = try present.Presenter.create(gpa, &conn, surface);
+
+while (running) {
+    if (presenter.ready()) {
+        if (try pool.acquire(width, height, .xrgb8888)) |buffer| {
+            draw(buffer.pixels(), buffer.stride);
+            try presenter.present(buffer, .{ .damage = &.{changed}, .scale = 2 });
+        }
+    }
+    _ = try conn.dispatch();
+}
+```
+
+- `BufferPool.acquire` hands out a buffer the compositor is not using, or
+  null when every buffer is busy and `Options.max_buffers` (three) are made.
+  Asking for another size or format is a resize: free buffers of the old
+  shape are destroyed, busy ones when the compositor releases them.
+- `Presenter.present` attaches, sets the buffer scale when it changes,
+  damages with `damage_buffer` (or `damage` in surface coordinates before
+  `wl_surface` version 4), commits, and flushes. `ready` is false until the
+  compositor answers the frame callback, and `on_frame` is called when it
+  does.
+- Formats are DRM fourcc codes, as `present.Format`, so that the dma-buf
+  backing planned behind the same interface speaks the same values. For
+  that, `zwp_linux_dmabuf_v1` and `wp_linux_drm_syncobj_v1` come from
+  `extra`: `stable/linux-dmabuf/linux-dmabuf-v1.xml` and
+  `staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml` under the
+  `wayland-protocols` lazy path.
 
 ### Where the protocol XML comes from
 
@@ -152,6 +201,9 @@ $ ./tools/headless.sh
 - `tests/client.zig` plays the compositor at the other end of a socketpair:
   globals, a round trip, descriptors in both directions — including more than
   one `sendmsg` carries — protocol errors, and a compositor that goes away.
+- `tests/present.zig` does the same for presentation: formats, the pixels
+  the compositor maps, buffers held and released, resizing, damage and
+  scale, and frame pacing.
 - The generated bindings themselves, for the default set and for every
   protocol in the wayland-protocols release at once — the real test of the
   scanner.
@@ -167,7 +219,8 @@ test_step.dependOn(&b.addRunArtifact(protocols_test).step);
 ```
 
 `tools/headless.sh` runs both examples against a headless weston, from the
-devshell, so that the client meets a real compositor without a display.
+devshell — the window for ten frames — so that the client meets a real
+compositor without a display.
 
 ## Documentation
 

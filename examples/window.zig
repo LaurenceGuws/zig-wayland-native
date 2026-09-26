@@ -1,39 +1,43 @@
 // SPDX-FileCopyrightText: © 2026 Jeffrey C. Ollie <jeff@ocjtech.us>
 // SPDX-License-Identifier: MIT
 
-//! A window: an `xdg_toplevel` showing a gradient drawn into shared memory,
-//! which follows the size the compositor asks for and goes away when it is
-//! closed.
+//! A window: an `xdg_toplevel` showing a moving gradient, drawn by the CPU
+//! into buffers from `present.BufferPool` and put on screen by
+//! `present.Presenter` as fast as the compositor asks for frames. It follows
+//! the size the compositor asks for and goes away when it is closed.
 //!
-//! `--once` draws the first frame, waits for the compositor to have it, and
-//! exits, which is how to check it against a headless compositor.
+//! `--frames N` exits after N frames, once the compositor has them, which is
+//! how to check it against a headless compositor.
 
 const std = @import("std");
-const linux = std.os.linux;
 const Connection = @import("client").Connection;
+const present = @import("present");
 const protocols = @import("wayland-protocols");
 const wl = protocols.wl;
 const xdg = protocols.xdg;
 
 const State = struct {
     compositor: ?wl.Compositor = null,
-    shm: ?wl.Shm = null,
+    wl_shm: ?wl.Shm = null,
     wm_base: ?xdg.WmBase = null,
 
-    surface: wl.Surface = undefined,
-    width: i32 = 640,
-    height: i32 = 480,
-    frames: usize = 0,
+    width: u32 = 640,
+    height: u32 = 480,
+    /// The first configure has been acknowledged, so buffers may be attached.
+    configured: bool = false,
     running: bool = true,
 };
 
 pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const once = for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--once")) break true;
-    } else false;
+    var frame_limit: ?usize = null;
+    for (args[1..], 1..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--frames") and i + 1 < args.len)
+            frame_limit = try std.fmt.parseInt(usize, args[i + 1], 10);
+    }
 
-    var conn: Connection = try .connect(init.gpa, init.io, init.environ_map);
+    var conn: Connection = try .connect(gpa, init.io, init.environ_map);
     defer conn.deinit();
     const s = &conn.session;
 
@@ -44,11 +48,18 @@ pub fn main(init: std.process.Init) !void {
 
     const compositor = state.compositor orelse return error.NoCompositor;
     const wm_base = state.wm_base orelse return error.NoXdgWmBase;
-    if (state.shm == null) return error.NoShm;
     try conn.setListener(wm_base, {}, onWmBaseEvent);
 
-    state.surface = try compositor.createSurface(s);
-    const xdg_surface = try wm_base.getXdgSurface(s, state.surface);
+    const shm: *present.Shm = try .create(gpa, &conn, state.wl_shm orelse return error.NoShm);
+    defer shm.destroy();
+    const pool: *present.BufferPool = try .create(gpa, &conn, shm, .{});
+    defer pool.destroy();
+
+    const surface = try compositor.createSurface(s);
+    const presenter: *present.Presenter = try .create(gpa, &conn, surface);
+    defer presenter.destroy();
+
+    const xdg_surface = try wm_base.getXdgSurface(s, surface);
     const toplevel = try xdg_surface.getToplevel(s);
     try conn.setListener(xdg_surface, &state, onXdgSurfaceEvent);
     try conn.setListener(toplevel, &state, onToplevelEvent);
@@ -56,14 +67,36 @@ pub fn main(init: std.process.Init) !void {
     try toplevel.setAppId(s, "dev.jcollie.zig-wayland-native");
     // Nothing may be attached until the compositor has sent the first
     // configure, and it sends that in reply to this empty commit.
-    try state.surface.commit(s);
+    try surface.commit(s);
 
+    var frames: usize = 0;
     while (state.running) {
+        if (state.configured and presenter.ready()) {
+            if (try pool.acquire(state.width, state.height, .xrgb8888)) |buffer| {
+                draw(buffer, frames);
+                try presenter.present(buffer, .{});
+                frames += 1;
+                if (frame_limit) |limit| if (frames >= limit) {
+                    try conn.roundtrip();
+                    std.log.info("presented {d} frames at {d}x{d} from {d} buffers", .{ frames, state.width, state.height, pool.count() });
+                    return;
+                };
+            }
+        }
         _ = try conn.dispatch();
-        if (once and state.frames > 0) {
-            try conn.roundtrip();
-            std.log.info("drew a {d}x{d} frame", .{ state.width, state.height });
-            break;
+    }
+}
+
+/// A gradient with a checkerboard over it, sliding a little every frame.
+fn draw(buffer: *present.Buffer, frame: usize) void {
+    const shift = frame * 4;
+    for (0..buffer.height) |y| {
+        const row: []align(1) u32 = @ptrCast(buffer.pixels()[y * buffer.stride ..][0 .. buffer.width * 4]);
+        for (row, 0..) |*pixel, x| {
+            const r: u32 = @intCast(x * 255 / buffer.width);
+            const g: u32 = @intCast(y * 255 / buffer.height);
+            const b: u32 = if (((x + shift) / 32 + y / 32) % 2 == 0) 0xc0 else 0x60;
+            pixel.* = r << 16 | g << 8 | b;
         }
     }
 }
@@ -77,7 +110,7 @@ fn onRegistryEvent(state: *State, conn: *Connection, registry: wl.Registry, even
     if (std.mem.eql(u8, global.interface, "wl_compositor")) {
         state.compositor = try registry.bind(s, global.name, wl.Compositor, @min(global.version, 4));
     } else if (std.mem.eql(u8, global.interface, "wl_shm")) {
-        state.shm = try registry.bind(s, global.name, wl.Shm, 1);
+        state.wl_shm = try registry.bind(s, global.name, wl.Shm, 1);
     } else if (std.mem.eql(u8, global.interface, "xdg_wm_base")) {
         state.wm_base = try registry.bind(s, global.name, xdg.WmBase, @min(global.version, 2));
     }
@@ -94,8 +127,8 @@ fn onToplevelEvent(state: *State, _: *Connection, _: xdg.Toplevel, event: xdg.To
         // Zero means the compositor has no opinion, and the window keeps the
         // size it has.
         .configure => |c| {
-            if (c.width > 0) state.width = c.width;
-            if (c.height > 0) state.height = c.height;
+            if (c.width > 0) state.width = @intCast(c.width);
+            if (c.height > 0) state.height = @intCast(c.height);
         },
         .close => state.running = false,
         else => {},
@@ -106,63 +139,7 @@ fn onXdgSurfaceEvent(state: *State, conn: *Connection, xdg_surface: xdg.Surface,
     switch (event) {
         .configure => |c| {
             try xdg_surface.ackConfigure(&conn.session, c.serial);
-            try draw(state, conn);
+            state.configured = true;
         },
     }
-}
-
-fn onBufferEvent(_: void, conn: *Connection, buffer: wl.Buffer, event: wl.Buffer.Event) !void {
-    switch (event) {
-        // The compositor has finished with it, and each frame gets a new one.
-        .release => try buffer.destroy(&conn.session),
-    }
-}
-
-/// Draws a frame into a new buffer and commits it.
-fn draw(state: *State, conn: *Connection) !void {
-    const s = &conn.session;
-    const width: usize = @intCast(state.width);
-    const height: usize = @intCast(state.height);
-    const stride = width * 4;
-    const size = stride * height;
-
-    const fd = try memfd(size);
-    // The descriptor travels with the request that names it, so it has to
-    // stay open until that request has been sent.
-    defer _ = linux.close(fd);
-
-    const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-    if (std.posix.errno(mapped) != .SUCCESS) return error.MapFailed;
-    const pixels: [*]u32 = @ptrFromInt(mapped);
-    defer _ = linux.munmap(@ptrCast(pixels), size);
-
-    for (0..height) |y| {
-        for (0..width) |x| {
-            const r: u32 = @intCast(x * 255 / width);
-            const g: u32 = @intCast(y * 255 / height);
-            const b: u32 = if ((x / 32 + y / 32) % 2 == 0) 0xc0 else 0x60;
-            pixels[y * width + x] = r << 16 | g << 8 | b;
-        }
-    }
-
-    const pool = try state.shm.?.createPool(s, fd, @intCast(size));
-    const buffer = try pool.createBuffer(s, 0, state.width, state.height, @intCast(stride), .xrgb8888);
-    // The buffer keeps what it needs of the pool alive.
-    try pool.destroy(s);
-    try conn.setListener(buffer, {}, onBufferEvent);
-
-    try state.surface.attach(s, buffer, 0, 0);
-    try state.surface.damage(s, 0, 0, state.width, state.height);
-    try state.surface.commit(s);
-    try conn.flush();
-    state.frames += 1;
-}
-
-fn memfd(size: usize) !linux.fd_t {
-    const rc = linux.memfd_create("zig-wayland-native", linux.MFD.CLOEXEC);
-    if (std.posix.errno(rc) != .SUCCESS) return error.MemfdFailed;
-    const fd: linux.fd_t = @intCast(rc);
-    errdefer _ = linux.close(fd);
-    if (std.posix.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.TruncateFailed;
-    return fd;
 }

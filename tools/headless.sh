@@ -4,8 +4,9 @@
 
 # Runs the examples against a headless weston, so that they meet a real
 # compositor without a display: `globals` must list what weston advertises,
-# and `window --once` must get a toplevel configured and a frame committed
-# without a protocol error. Expects `zig build` to have run, and weston on
+# and `window --frames 10` must get a toplevel configured and ten frames
+# presented, paced by frame callbacks and drawn into buffers the compositor
+# has released, without a protocol error. Expects `zig build` to have run, and weston on
 # PATH, which the devshell provides.
 
 set -euo pipefail
@@ -27,4 +28,4 @@ done
 ./zig-out/bin/globals | tee "$runtime_dir/globals.txt"
 grep -q ' wl_compositor ' "$runtime_dir/globals.txt"
 grep -q ' xdg_wm_base ' "$runtime_dir/globals.txt"
-timeout 30 ./zig-out/bin/window --once
+timeout 30 ./zig-out/bin/window --frames 10
