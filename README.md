@@ -1,0 +1,218 @@
+<!--
+SPDX-FileCopyrightText: © 2026 Jeffrey C. Ollie <jeff@ocjtech.us>
+
+SPDX-License-Identifier: MIT
+-->
+
+# zig-wayland-native
+
+A Wayland client for Zig 0.16 with no libwayland in it: a scanner that turns
+protocol XML into Zig bindings at build time, the wire protocol with the I/O
+taken out, and a client that speaks it over a Unix socket, file descriptors
+and all.
+
+The [API documentation][docs] is generated from the doc comments, which is
+where most of the explanation lives, and is published from `main`.
+
+[docs]: https://jeff.jcollie.page/zig-wayland-native/
+
+## Modules
+
+The package is named `wayland` and exports three modules, each depending only
+on the one before it.
+
+| Module | Depends on | What it does |
+| --- | --- | --- |
+| `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
+| `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
+| `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
+
+The bindings the scanner generates are a fourth module, built in the
+consumer's own build, which imports only `protocol`. Each interface becomes a
+struct holding an object id: `wl_surface` is `wl.Surface`, `xdg_toplevel` is
+`xdg.Toplevel`. Each has its enums, as open `enum(u32)` types or, for a
+bitfield, a `packed struct(u32)` of flags; an `Event` union with a `decode`;
+and a method per request, which queues it on a `protocol.Session`. A request
+that creates an object returns it, typed, and `wl_registry.bind` takes the
+type to bind as a parameter.
+
+## Usage
+
+```console
+$ zig fetch --save git+https://git.jcollie.dev/jeff/zig-wayland-native.git
+```
+
+In `build.zig`, `addProtocols` runs the scanner over the core protocol,
+`xdg-shell`, and whatever else is asked for, and returns the bindings as a
+module:
+
+```zig
+const wayland = @import("wayland");
+
+const wayland_dep = b.dependency("wayland", .{});
+const protocols = wayland.addProtocols(b, wayland_dep, .{
+    .target = target,
+    .optimize = optimize,
+    .extra = &.{
+        wayland_dep.namedLazyPath("wayland-protocols").path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
+    },
+});
+exe.root_module.addImport("wayland-protocols", protocols);
+exe.root_module.addImport("wayland-client", wayland_dep.module("client"));
+```
+
+and then:
+
+```zig
+const Connection = @import("wayland-client").Connection;
+const wl = @import("wayland-protocols").wl;
+
+pub fn main(init: std.process.Init) !void {
+    var conn: Connection = try .connect(init.gpa, init.io, init.environ_map);
+    defer conn.deinit();
+
+    const display: wl.Display = .{ .id = .display };
+    const registry = try display.getRegistry(&conn.session);
+    try conn.setListener(registry, {}, onRegistryEvent);
+    try conn.roundtrip();
+}
+
+fn onRegistryEvent(_: void, _: *Connection, _: wl.Registry, event: wl.Registry.Event) void {
+    switch (event) {
+        .global => |g| std.debug.print("{s} v{d}\n", .{ g.interface, g.version }),
+        .global_remove => {},
+    }
+}
+```
+
+`examples/globals.zig` is that, and `examples/window.zig` puts an
+`xdg_toplevel` on the screen with a gradient drawn into a `wl_shm` buffer:
+
+```console
+$ zig build run-globals
+$ zig build run-window
+```
+
+### Where the protocol XML comes from
+
+The Zig build system fetches it. The `wayland` and `wayland-protocols`
+release tarballs are dependencies in `build.zig.zon`, pinned by hash like any
+other package, so nothing is read from the system and the build is the same
+everywhere. A consumer reaches them through two named lazy paths:
+`wayland-core`, the directory holding `wayland.xml`, and `wayland-protocols`,
+the root of that release. A protocol file of the consumer's own is any
+`LazyPath`.
+
+## Design
+
+**The protocol has no I/O in it.** `protocol.Session` takes bytes and file
+descriptors in and hands events out; it queues requests as bytes and
+descriptors for somebody else to send. It cannot even close a descriptor.
+That is what lets every part of the protocol be tested with byte slices, and
+it leaves `client` with nothing but the socket.
+
+**Ownership of file descriptors is explicit.** A descriptor passed to a
+request is borrowed until it has been sent — `Connection.flush` — and the
+caller closes it afterwards. A descriptor in an event belongs to the listener
+that receives it. One in an event nobody is listening for, or one addressed
+to an object already destroyed, is closed by the connection.
+
+**Ids are not reused early.** An object the client destroys stays a zombie
+until the compositor confirms with `delete_id`, so that events already on
+their way to it are recognized and dropped rather than delivered to whatever
+took the id next. A listener lives in the object's entry and goes with it.
+
+**The input is hostile.** Every length the compositor sends is checked
+against what arrived before it is used; a server id out of sequence is
+refused rather than allocated up to; a malformed message fails the session
+with an error, never a panic.
+
+**The standard library's `sendmsg` cannot be used.** `std.Io.net` can carry
+ancillary data, but always names a destination address, and Linux refuses one
+on a connected stream socket with `EISCONN`. The socket is connected through
+`std.Io.net` and then read and written with `sendmsg(2)` and `recvmsg(2)`
+directly, which is why `client` is Linux-only.
+
+**libwayland's limits are kept.** A message is at most 4096 bytes, and one
+`sendmsg` carries at most 28 descriptors, split at a message boundary when
+more are queued, because a compositor built on libwayland accepts no more.
+
+## Testing
+
+```console
+$ zig build test
+$ ./tools/headless.sh
+```
+
+`zig build test` covers the three modules and the suites beside them:
+
+- `tests/bindings.zig` drives the generated core and `xdg-shell` bindings
+  through a session with no socket, checking requests as the bytes they
+  become.
+- `tests/client.zig` plays the compositor at the other end of a socketpair:
+  globals, a round trip, descriptors in both directions — including more than
+  one `sendmsg` carries — protocol errors, and a compositor that goes away.
+- The generated bindings themselves, for the default set and for every
+  protocol in the wayland-protocols release at once — the real test of the
+  scanner.
+
+Zig analyses only what is referenced, so a binding nobody calls could fail
+to compile unnoticed. Every generated file therefore ends with a test that
+walks all of its declarations, and it runs whenever the bindings are a test's
+root module. A consumer gets the same check for the protocols it generated:
+
+```zig
+const protocols_test = b.addTest(.{ .root_module = protocols });
+test_step.dependOn(&b.addRunArtifact(protocols_test).step);
+```
+
+`tools/headless.sh` runs both examples against a headless weston, from the
+devshell, so that the client meets a real compositor without a display.
+
+## Documentation
+
+```console
+$ zig build docs         # into zig-out/docs
+$ zig build docs-serve   # and read it at http://127.0.0.1:8000
+```
+
+It has to be served rather than opened: the viewer fetches its sources and its
+WebAssembly at runtime, which a browser refuses to do from a `file://` page.
+
+## Repository
+
+The repository's home is my Forgejo instance at
+[git.jcollie.dev/jeff/zig-wayland-native](https://git.jcollie.dev/jeff/zig-wayland-native),
+which is where CI runs.
+
+```console
+$ git clone https://git.jcollie.dev/jeff/zig-wayland-native.git
+```
+
+## License
+
+MIT, and [REUSE](https://reuse.software/) compliant: `reuse lint` passes.
+
+[zxml]: https://git.jcollie.dev/jeff/zxml
+
+## References cited
+
+- The Linux man-pages project. *cmsg(3) — access ancillary
+  data*. Linux manual pages. <https://man7.org/linux/man-pages/man3/cmsg.3.html>
+- The Linux man-pages project. *memfd_create(2) — create an anonymous file*.
+  Linux manual pages. <https://man7.org/linux/man-pages/man2/memfd_create.2.html>
+- The Linux man-pages project. *recvmsg(2) — receive a message from a
+  socket*. Linux manual pages. <https://man7.org/linux/man-pages/man2/recvmsg.2.html>
+- The Linux man-pages project. *sendmsg(2) — send a message on a socket*.
+  Linux manual pages. <https://man7.org/linux/man-pages/man2/sendmsg.2.html>
+- The Linux man-pages project. *unix(7) — sockets for local interprocess
+  communication*. Linux manual pages. <https://man7.org/linux/man-pages/man7/unix.7.html>
+- Ollie, J. C. *zxml* [Computer software]. <https://git.jcollie.dev/jeff/zxml>
+- The Wayland project. *The Wayland Protocol*. Wayland.
+  <https://wayland.freedesktop.org/docs/book/>
+- The Wayland project. *Wire Format*. In *The Wayland Protocol*.
+  <https://wayland.freedesktop.org/docs/book/Protocol.html#wire-format>
+- The Wayland project. *Wayland* (Version 1.26.0) [Computer software].
+  freedesktop.org. <https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz>
+- The Wayland project. *wayland-protocols* (Version 1.49) [Computer software].
+  freedesktop.org. <https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz>
