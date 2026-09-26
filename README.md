@@ -189,6 +189,41 @@ which is where CI runs.
 $ git clone https://git.jcollie.dev/jeff/zig-wayland-native.git
 ```
 
+It is mirrored on Tangled at <https://tangled.org/jcollie.dev/zig-wayland-native>,
+and it is also published on [Radicle][radicle], a peer-to-peer forge built on
+git, where the copy needs no account and no server anyone has to keep running.
+The repository's identifier there is
+
+```
+rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
+```
+
+and this fetches it:
+
+```console
+$ rad clone rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
+```
+
+Any of the three is the whole project, on the `main` branch, with the same
+history.
+
+`rad clone` finds seeds through your local node's routing table rather than
+through a known host, so the node has to be running before it can find
+anything:
+
+```console
+$ rad node start
+```
+
+If you already have the repository and only want to help host it, seeding it
+tells your node to carry a copy for others:
+
+```console
+$ rad seed rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
+```
+
+[radicle]: https://radicle.xyz
+
 ## License
 
 MIT, and [REUSE](https://reuse.software/) compliant: `reuse lint` passes.
