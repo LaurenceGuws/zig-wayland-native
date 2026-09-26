@@ -91,6 +91,9 @@
               # For trying the examples against a compositor that is not the
               # desktop: `weston --backend=headless`, and `wayland-info` to
               # compare what it advertises with what `run-globals` prints.
+              # sway is there for explicit sync, which headless weston does
+              # not offer and headless sway on GLES does.
+              pkgs.sway
               pkgs.wayland-utils
               pkgs.weston
             ]

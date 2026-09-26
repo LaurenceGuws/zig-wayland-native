@@ -98,12 +98,16 @@ fn onRegistryEvent(_: void, _: *Connection, _: wl.Registry, event: wl.Registry.E
 `xdg_toplevel` on the screen with a moving gradient, drawn by the CPU into
 buffers from the `present` module. `examples/dmabuf.zig` does the same with
 dma-bufs made from memfds through `/dev/udmabuf`, which needs a compositor
-with a GPU renderer and access to that device:
+with a GPU renderer and access to that device. With `--explicit-sync` it
+gives each buffer a DRM syncobj timeline, made with the kernel's syncobj
+ioctls on the compositor's render node, signals acquire points from the CPU,
+and waits on release points; still no GPU API anywhere:
 
 ```console
 $ zig build run-globals
 $ zig build run-window
 $ zig build run-dmabuf
+$ zig build run-dmabuf -- --explicit-sync
 ```
 
 ### Presenting frames
@@ -262,7 +266,11 @@ test_step.dependOn(&b.addRunArtifact(protocols_test).step);
 devshell — the window for ten frames — so that the client meets a real
 compositor without a display. Where `/dev/udmabuf` and a render node are
 available it runs the dma-buf example under weston's GL renderer as well,
-and says so when it skips it.
+and then with explicit sync under a headless sway on GLES, which offers
+`wp_linux_drm_syncobj_manager_v1` where headless weston does not: sixty
+frames from two buffers, which only works if the compositor signals the
+release points. Each of those stages says so when it is skipped, as it is on
+a runner with no GPU.
 
 ## Documentation
 
@@ -340,6 +348,8 @@ MIT, and [REUSE](https://reuse.software/) compliant: `reuse lint` passes.
 - The Linux kernel developers. *Buffer Sharing and Synchronization
   (dma-buf)*. The Linux Kernel documentation.
   <https://docs.kernel.org/driver-api/dma-buf.html>
+- The Linux kernel developers. *drm.h*. Linux kernel source.
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/drm/drm.h>
 - The Linux kernel developers. *drm_fourcc.h*. Linux kernel source.
   <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/drm/drm_fourcc.h>
 - The Linux kernel developers. *udmabuf.h*. Linux kernel source.
