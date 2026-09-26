@@ -31,8 +31,9 @@ consumer's own bindings.</p>
   <dd>The socket: connecting, sending and receiving with file descriptors, and
   dispatching events to listeners. Depends on <code>protocol</code>; Linux only.</dd>
   <dt><a href="present/">present</a></dt>
-  <dd>Buffers in shared memory and a presenter that puts them on a surface at
-  the compositor's pace. Depends on <code>client</code> and the generated
+  <dd>Buffers in shared memory or dma-bufs, a presenter that puts them on a
+  surface at the compositor's pace with explicit sync if asked, and
+  linux-dmabuf feedback. Depends on <code>client</code> and the generated
   bindings; Linux only.</dd>
 </dl>
 </body>

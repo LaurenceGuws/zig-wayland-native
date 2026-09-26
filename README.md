@@ -26,7 +26,7 @@ on the one before it, and builds a fourth against the consumer's bindings.
 | `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
 | `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
 | `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
-| `present` | `client` and the consumer's bindings | Buffers in shared memory that are never handed out while the compositor holds them, and a presenter that puts them on a `wl_surface` at the pace of its frame callbacks. Linux only |
+| `present` | `client` and the consumer's bindings | Buffers — in shared memory, or dma-bufs from a GPU allocator — that are never handed out while the compositor holds them; a presenter that puts them on a `wl_surface` at the pace of its frame callbacks, with explicit sync if asked; and linux-dmabuf feedback. Linux only |
 
 The bindings the scanner generates are a fourth module, built in the
 consumer's own build, which imports only `protocol`. Each interface becomes a
@@ -96,11 +96,14 @@ fn onRegistryEvent(_: void, _: *Connection, _: wl.Registry, event: wl.Registry.E
 
 `examples/globals.zig` is that, and `examples/window.zig` puts an
 `xdg_toplevel` on the screen with a moving gradient, drawn by the CPU into
-buffers from the `present` module:
+buffers from the `present` module. `examples/dmabuf.zig` does the same with
+dma-bufs made from memfds through `/dev/udmabuf`, which needs a compositor
+with a GPU renderer and access to that device:
 
 ```console
 $ zig build run-globals
 $ zig build run-window
+$ zig build run-dmabuf
 ```
 
 ### Presenting frames
@@ -135,12 +138,41 @@ while (running) {
   `wl_surface` version 4), commits, and flushes. `ready` is false until the
   compositor answers the frame callback, and `on_frame` is called when it
   does.
-- Formats are DRM fourcc codes, as `present.Format`, so that the dma-buf
-  backing planned behind the same interface speaks the same values. For
-  that, `zwp_linux_dmabuf_v1` and `wp_linux_drm_syncobj_v1` come from
-  `extra`: `stable/linux-dmabuf/linux-dmabuf-v1.xml` and
-  `staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml` under the
-  `wayland-protocols` lazy path.
+- Formats are DRM fourcc codes, as `present.Format`, the same values
+  whether a buffer is in shared memory or a dma-buf.
+
+### dma-buf and explicit sync
+
+A GPU renderer that exports its images hands them to the compositor with no
+copy through the same `acquire` and `present`. It needs two more protocols in
+the bindings, passed to `addProtocols` in `extra`:
+`stable/linux-dmabuf/linux-dmabuf-v1.xml` and
+`staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml`, under the
+`wayland-protocols` lazy path. Without them `present` still compiles, and
+`present.has_dmabuf` and `present.has_syncobj` are false.
+
+- `present.Dmabuf` takes over a bound `zwp_linux_dmabuf_v1`. From version 4
+  it reads the default feedback: the main device, the format table, and the
+  tranches of format and modifier pairs in the compositor's order of
+  preference. `modifiers(format)` gives them in that order. A new batch
+  mid-session replaces the old one whole and sets `changed` and calls
+  `on_change`. `surfaceFeedback` gives one surface's own. At version 3 it
+  reads the `modifier` events instead, and `mainDevice()` is null, because
+  such a compositor never says.
+- `BufferPool.createDmabuf` takes a `Dmabuf.BufferAllocator`: `allocate` is
+  offered the compositor's modifiers for the format and returns up to four
+  planes, and `free` gets its handle back when the pool retires the buffer.
+  The pool builds the `wl_buffer` with `zwp_linux_buffer_params_v1`'s
+  asynchronous `create`, so a refusal is `error.BufferCreationFailed` rather
+  than a protocol error. The plane descriptors stay the allocator's: sent
+  and flushed before `acquire` returns, never closed by the pool.
+- `present.Syncobj` imports DRM syncobj timelines, and
+  `Presenter.enableExplicitSync` turns explicit sync on for a surface. From
+  then on every `present` needs `.sync`, an acquire and a release point,
+  and only a dma-buf may be presented — the protocol would end the
+  connection over either, so `present` refuses first. The compositor no
+  longer promises `wl_buffer.release` then, and the consumer calls
+  `BufferPool.released` once the release point has signalled.
 
 ### Where the protocol XML comes from
 
@@ -204,6 +236,14 @@ $ ./tools/headless.sh
 - `tests/present.zig` does the same for presentation: formats, the pixels
   the compositor maps, buffers held and released, resizing, damage and
   scale, and frame pacing.
+- `tests/dmabuf.zig`: linux-dmabuf feedback read from a real format table
+  and replaced mid-session, the version 3 fallback, the params requests
+  byte for byte down to the modifier's split and the plane order, a refused
+  buffer, and the rules of explicit sync.
+
+`present`'s own tests run twice, built against bindings with and without
+linux-dmabuf and linux-drm-syncobj, so that neither configuration can stop
+compiling unnoticed.
 - The generated bindings themselves, for the default set and for every
   protocol in the wayland-protocols release at once — the real test of the
   scanner.
@@ -218,9 +258,11 @@ const protocols_test = b.addTest(.{ .root_module = protocols });
 test_step.dependOn(&b.addRunArtifact(protocols_test).step);
 ```
 
-`tools/headless.sh` runs both examples against a headless weston, from the
+`tools/headless.sh` runs the examples against a headless weston, from the
 devshell — the window for ten frames — so that the client meets a real
-compositor without a display.
+compositor without a display. Where `/dev/udmabuf` and a render node are
+available it runs the dma-buf example under weston's GL renderer as well,
+and says so when it skips it.
 
 ## Documentation
 
@@ -295,6 +337,13 @@ MIT, and [REUSE](https://reuse.software/) compliant: `reuse lint` passes.
   Linux manual pages. <https://man7.org/linux/man-pages/man2/sendmsg.2.html>
 - The Linux man-pages project. *unix(7) — sockets for local interprocess
   communication*. Linux manual pages. <https://man7.org/linux/man-pages/man7/unix.7.html>
+- The Linux kernel developers. *Buffer Sharing and Synchronization
+  (dma-buf)*. The Linux Kernel documentation.
+  <https://docs.kernel.org/driver-api/dma-buf.html>
+- The Linux kernel developers. *drm_fourcc.h*. Linux kernel source.
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/drm/drm_fourcc.h>
+- The Linux kernel developers. *udmabuf.h*. Linux kernel source.
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/udmabuf.h>
 - Ollie, J. C. *zxml* [Computer software]. <https://git.jcollie.dev/jeff/zxml>
 - The Wayland project. *The Wayland Protocol*. Wayland.
   <https://wayland.freedesktop.org/docs/book/>

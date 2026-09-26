@@ -13,13 +13,21 @@
 //!
 //! This owns no listener of the surface's, only of the frame callbacks it
 //! requests, so the caller keeps the surface's own events.
+//!
+//! With `enableExplicitSync`, each present carries an acquire and a release
+//! point on DRM syncobj timelines instead of relying on implicit sync; see
+//! `Syncobj` for what that changes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Connection = @import("client").Connection;
 const Session = @import("protocol").Session;
-const wl = @import("wayland-protocols").wl;
+const protocols = @import("wayland-protocols");
+const wl = protocols.wl;
 const Buffer = @import("BufferPool.zig").Buffer;
+const bindings = @import("bindings.zig");
+const Syncobj = if (bindings.has_syncobj) @import("Syncobj.zig") else void;
+const SyncSurface = if (bindings.has_syncobj) protocols.wp.LinuxDrmSyncobjSurfaceV1 else void;
 
 const Presenter = @This();
 
@@ -35,6 +43,9 @@ frame: ?wl.Callback = null,
 last_frame_time: ?u32 = null,
 /// Called when the compositor answers a frame callback.
 on_frame: ?Hook = null,
+/// The surface's explicit sync object, once `enableExplicitSync` has made
+/// one.
+sync_surface: ?SyncSurface = null,
 
 pub const Hook = struct {
     context: ?*anyopaque,
@@ -57,9 +68,24 @@ pub const Options = struct {
     /// buffer drawn at twice the surface's size for an output of scale 2 is
     /// presented with `.scale = 2`.
     scale: ?i32 = null,
+    /// The acquire and release points, which are required once
+    /// `enableExplicitSync` has been called and refused before it. Needs
+    /// linux-drm-syncobj in the bindings.
+    sync: ?(if (bindings.has_syncobj) Syncobj.Points else void) = null,
 };
 
-pub const PresentError = Connection.IoError || Session.RequestError;
+pub const PresentError = Connection.IoError || Session.RequestError || error{
+    /// Explicit sync is on for this surface, and no points were given; the
+    /// protocol would end the connection over it.
+    SyncPointsRequired,
+    /// Points were given, and explicit sync is not on for this surface.
+    ExplicitSyncNotEnabled,
+    /// Explicit sync is only defined for dma-buf buffers.
+    SyncRequiresDmabuf,
+    /// The acquire point is not before the release point on the same
+    /// timeline; the protocol would end the connection over it.
+    ConflictingSyncPoints,
+};
 
 /// A presenter for `surface`. `conn` must stay where it is for as long as
 /// this does.
@@ -74,7 +100,28 @@ pub fn create(gpa: Allocator, conn: *Connection, surface: wl.Surface) Allocator.
 pub fn destroy(p: *Presenter) void {
     // The callback may still be answered, and must not reach freed memory.
     if (p.frame) |cb| p.conn.clearListener(cb) catch {};
+    p.disableExplicitSync();
     p.gpa.destroy(p);
+}
+
+/// Turns on explicit sync for the surface: from the next commit on, every
+/// `present` must carry `Options.sync`, and only dma-buf buffers may be
+/// presented. The protocol allows one sync object per surface. Needs
+/// linux-drm-syncobj in the bindings, and is `void` without it.
+pub const enableExplicitSync = if (bindings.has_syncobj) enableExplicitSyncImpl else {};
+
+fn enableExplicitSyncImpl(p: *Presenter, syncobj: Syncobj) Session.RequestError!void {
+    if (p.sync_surface != null) return;
+    p.sync_surface = try syncobj.manager.getSurface(&p.conn.session, p.surface);
+}
+
+/// Turns explicit sync off again, and `wl_buffer.release` means something
+/// once more for buffers presented after this.
+pub fn disableExplicitSync(p: *Presenter) void {
+    if (bindings.has_syncobj) {
+        if (p.sync_surface) |sync| sync.destroy(&p.conn.session) catch {};
+    }
+    p.sync_surface = null;
 }
 
 /// Whether the compositor has answered the last frame callback, so that a
@@ -90,6 +137,17 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
     std.debug.assert(buffer.state == .acquired);
     const s = &p.conn.session;
     const version = s.versionOf(p.surface.id) orelse return error.InvalidObject;
+
+    // Everything the protocol would punish with a protocol error is refused
+    // here, before anything is sent.
+    if (bindings.has_syncobj) {
+        if (p.sync_surface != null) {
+            const sync = options.sync orelse return error.SyncPointsRequired;
+            if (buffer.storage != .dmabuf) return error.SyncRequiresDmabuf;
+            if (sync.acquire.timeline.object.id == sync.release.timeline.object.id and
+                sync.acquire.value >= sync.release.value) return error.ConflictingSyncPoints;
+        } else if (options.sync != null) return error.ExplicitSyncNotEnabled;
+    }
 
     if (p.frame == null) {
         const cb = try p.surface.frame(s);
@@ -120,8 +178,17 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
         }
     }
 
+    if (bindings.has_syncobj) {
+        if (p.sync_surface) |sync_surface| {
+            const sync = options.sync.?;
+            try sync_surface.setAcquirePoint(s, sync.acquire.timeline.object, @truncate(sync.acquire.value >> 32), @truncate(sync.acquire.value));
+            try sync_surface.setReleasePoint(s, sync.release.timeline.object, @truncate(sync.release.value >> 32), @truncate(sync.release.value));
+        }
+    }
+
     try p.surface.commit(s);
     buffer.state = .busy;
+    buffer.explicit_release = p.sync_surface != null;
     try p.conn.flush();
 }
 

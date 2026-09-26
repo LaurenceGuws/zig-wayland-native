@@ -172,15 +172,29 @@ pub fn build(b: *std.Build) void {
         wayland_xml.path("protocol/wayland.xml"),
         wayland_protocols.path("stable/xdg-shell/xdg-shell.xml"),
     };
-    const bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
+    // The bindings the tests and examples use: the default two, and the two
+    // that `present`'s dma-buf and explicit sync support need.
+    const bindings = generate(b, scanner_exe, protocol, default_xml, .{
+        .target = target,
+        .optimize = optimize,
+        .extra = &.{
+            wayland_protocols.path("stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+            wayland_protocols.path("staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"),
+        },
+    });
     const present = presentModule(b, b.path("src/present/root.zig"), protocol, client, bindings);
+    // And built against the default two alone, as a consumer who never asked
+    // for dma-buf has it, so that nothing reaches for an interface that is not
+    // there.
+    const minimal_bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
+    const present_minimal = presentModule(b, b.path("src/present/root.zig"), protocol, client, minimal_bindings);
 
     // -- tests ---------------------------------------------------------------
 
     const test_step = b.step("test", "Run tests");
     const check_step = b.step("check", "Compile everything without running it");
 
-    for ([_]*std.Build.Module{ scanner, protocol, client, present }) |module| {
+    for ([_]*std.Build.Module{ scanner, protocol, client, present, present_minimal }) |module| {
         const t = b.addTest(.{ .root_module = module });
         test_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
@@ -225,6 +239,20 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(present_tests).step);
 
+    // dma-buf and explicit sync, with the same fake compositor.
+    const dmabuf_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/dmabuf.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "client", .module = client },
+            .{ .name = "present", .module = present },
+            .{ .name = "wayland-protocols", .module = bindings },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(dmabuf_tests).step);
+
     // The generated bindings carry a test that analyses every declaration in
     // them, which runs when they are a test's root module. For the default
     // set, and for every protocol in the wayland-protocols release at once,
@@ -242,7 +270,7 @@ pub fn build(b: *std.Build) void {
 
     // -- examples ------------------------------------------------------------
 
-    for ([_][]const u8{ "globals", "window" }) |name| {
+    for ([_][]const u8{ "globals", "window", "dmabuf" }) |name| {
         const exe = b.addExecutable(.{
             .name = name,
             .root_module = b.createModule(.{

@@ -71,6 +71,18 @@ pub const Format = enum(u32) {
     }
 };
 
+/// Format modifiers: how a buffer's pixels are laid out in memory beyond the
+/// format itself -- tiling, compression. Everything else is vendor-specific
+/// and opaque here.
+pub const modifier = struct {
+    /// Plain rows, one after another: what every device can read.
+    pub const linear: u64 = 0;
+    /// No explicit modifier: the layout is whatever the driver chose, and
+    /// only the driver knows. This is what a compositor means when it offers
+    /// a format without modifiers.
+    pub const invalid: u64 = 0x00ff_ffff_ffff_ffff;
+};
+
 /// The DRM fourcc code for four characters, as `fourcc_code()` in
 /// `drm_fourcc.h` builds it.
 pub fn fourcc(comptime code: *const [4]u8) u32 {
