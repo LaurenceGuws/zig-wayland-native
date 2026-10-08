@@ -59,19 +59,19 @@ pub const AllocError = Allocator.Error || error{OutOfIds};
 pub fn allocate(map: *ObjectMap, gpa: Allocator, entry: Entry) AllocError!ObjectId {
     if (map.free.pop()) |id| {
         map.client.items[id] = entry;
-        return @enumFromInt(id);
+        return @fromBackingInt(id);
     }
     if (map.client.items.len == 0) try map.client.append(gpa, null);
     const id = map.client.items.len;
     if (id > client_max) return error.OutOfIds;
     try map.client.append(gpa, entry);
-    return @enumFromInt(id);
+    return @fromBackingInt(@as(u32, @intCast(id)));
 }
 
 /// Puts `entry` at a specific client id. Only `wl_display` needs this, since
 /// it is the one object both ends agree on without anything being sent.
 pub fn insertClient(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) Allocator.Error!void {
-    const index = @intFromEnum(id);
+    const index = @backingInt(id);
     std.debug.assert(index != 0 and !id.isServer());
     if (index >= map.client.items.len) try map.client.appendNTimes(gpa, null, index + 1 - map.client.items.len);
     map.client.items[index] = entry;
@@ -87,7 +87,7 @@ pub const InsertServerError = Allocator.Error || error{InvalidNewId};
 /// empty slots on the server's say-so.
 pub fn insertServer(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) InsertServerError!void {
     if (!id.isServer()) return error.InvalidNewId;
-    const index = @intFromEnum(id) - ObjectId.server_start;
+    const index = @backingInt(id) - ObjectId.server_start;
     if (index < map.server.items.len) {
         if (map.server.items[index] != null) return error.InvalidNewId;
         map.server.items[index] = entry;
@@ -127,12 +127,12 @@ pub fn release(map: *ObjectMap, gpa: Allocator, id: ObjectId) Allocator.Error!vo
     if (id == .null or id == .display or id.isServer()) return;
     const s = map.slot(id) orelse return;
     if (s.* == null) return;
-    try map.free.append(gpa, @intFromEnum(id));
+    try map.free.append(gpa, @backingInt(id));
     s.* = null;
 }
 
 fn slot(map: *const ObjectMap, id: ObjectId) ?*?Entry {
-    const raw = @intFromEnum(id);
+    const raw = @backingInt(id);
     const list, const index = if (id.isServer())
         .{ &map.server, raw - ObjectId.server_start }
     else
@@ -151,31 +151,31 @@ test "client ids count up from 1 and come back only after delete_id" {
 
     const a = try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 });
     const b = try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 });
-    try testing.expectEqual(@as(u32, 2), @intFromEnum(a));
-    try testing.expectEqual(@as(u32, 3), @intFromEnum(b));
+    try testing.expectEqual(@as(u32, 2), @backingInt(a));
+    try testing.expectEqual(@as(u32, 3), @backingInt(b));
 
     map.destroy(a);
     try testing.expect(map.get(a) != null);
     try testing.expect(map.getLive(a) == null);
-    try testing.expectEqual(@as(u32, 4), @intFromEnum(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
+    try testing.expectEqual(@as(u32, 4), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
 
     try map.release(testing.allocator, a);
     try map.release(testing.allocator, a);
     try testing.expect(map.get(a) == null);
     try testing.expectEqual(a, try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 }));
-    try testing.expectEqual(@as(u32, 5), @intFromEnum(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
+    try testing.expectEqual(@as(u32, 5), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
 }
 
 test "server ids must be dense" {
     var map: ObjectMap = .{};
     defer map.deinit(testing.allocator);
-    const first: ObjectId = @enumFromInt(ObjectId.server_start);
-    const second: ObjectId = @enumFromInt(ObjectId.server_start + 1);
-    const far: ObjectId = @enumFromInt(0xffff_ffff);
+    const first: ObjectId = @fromBackingInt(ObjectId.server_start);
+    const second: ObjectId = @fromBackingInt(ObjectId.server_start + 1);
+    const far: ObjectId = @fromBackingInt(0xffff_ffff);
 
     try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, second, .{ .interface = &dummy, .version = 1 }));
     try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, far, .{ .interface = &dummy, .version = 1 }));
-    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, @enumFromInt(5), .{ .interface = &dummy, .version = 1 }));
+    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, @fromBackingInt(5), .{ .interface = &dummy, .version = 1 }));
     try map.insertServer(testing.allocator, first, .{ .interface = &dummy, .version = 1 });
     try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, first, .{ .interface = &dummy, .version = 1 }));
     try map.insertServer(testing.allocator, second, .{ .interface = &dummy, .version = 1 });
@@ -189,8 +189,8 @@ test "unknown ids are simply absent" {
     var map: ObjectMap = .{};
     defer map.deinit(testing.allocator);
     try testing.expect(map.get(.null) == null);
-    try testing.expect(map.get(@enumFromInt(1234)) == null);
-    try testing.expect(map.get(@enumFromInt(0xffff_fff0)) == null);
-    map.destroy(@enumFromInt(1234));
-    try map.release(testing.allocator, @enumFromInt(1234));
+    try testing.expect(map.get(@fromBackingInt(1234)) == null);
+    try testing.expect(map.get(@fromBackingInt(0xffff_fff0)) == null);
+    map.destroy(@fromBackingInt(1234));
+    try map.release(testing.allocator, @fromBackingInt(1234));
 }

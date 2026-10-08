@@ -60,11 +60,11 @@ pub const ObjectId = enum(u32) {
     pub const server_start: u32 = 0xff00_0000;
 
     pub fn isServer(id: ObjectId) bool {
-        return @intFromEnum(id) >= server_start;
+        return @backingInt(id) >= server_start;
     }
 
     pub fn format(id: ObjectId, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{d}", .{@intFromEnum(id)});
+        try w.print("{d}", .{@backingInt(id)});
     }
 };
 
@@ -74,25 +74,25 @@ pub const Fixed = enum(i32) {
     _,
 
     pub fn fromInt(i: i24) Fixed {
-        return @enumFromInt(@as(i32, i) * 256);
+        return @fromBackingInt(@as(i32, i) * 256);
     }
 
     /// Rounds toward zero, and saturates rather than wrapping outside the
     /// range a 24.8 number can hold.
     pub fn fromDouble(d: f64) Fixed {
         const scaled = d * 256.0;
-        if (std.math.isNan(scaled)) return @enumFromInt(0);
+        if (std.math.isNan(scaled)) return @fromBackingInt(0);
         const clamped = std.math.clamp(scaled, std.math.minInt(i32), std.math.maxInt(i32));
-        return @enumFromInt(@as(i32, @intFromFloat(clamped)));
+        return @fromBackingInt(@as(i32, @intFromFloat(clamped)));
     }
 
     /// The integer part, rounded toward zero.
     pub fn toInt(f: Fixed) i32 {
-        return @divTrunc(@intFromEnum(f), 256);
+        return @divTrunc(@backingInt(f), 256);
     }
 
     pub fn toDouble(f: Fixed) f64 {
-        return @as(f64, @floatFromInt(@intFromEnum(f))) / 256.0;
+        return @as(f64, @floatFromInt(@backingInt(f))) / 256.0;
     }
 };
 
@@ -120,14 +120,14 @@ pub const Header = struct {
     pub fn decode(bytes: *const [header_size]u8) Header {
         const word = std.mem.readInt(u32, bytes[4..8], native_endian);
         return .{
-            .object = @enumFromInt(std.mem.readInt(u32, bytes[0..4], native_endian)),
+            .object = @fromBackingInt(std.mem.readInt(u32, bytes[0..4], native_endian)),
             .opcode = @truncate(word),
             .size = @intCast(word >> 16),
         };
     }
 
     pub fn encode(h: Header, bytes: *[header_size]u8) void {
-        std.mem.writeInt(u32, bytes[0..4], @intFromEnum(h.object), native_endian);
+        std.mem.writeInt(u32, bytes[0..4], @backingInt(h.object), native_endian);
         std.mem.writeInt(u32, bytes[4..8], @as(u32, h.size) << 16 | h.opcode, native_endian);
     }
 };
@@ -196,8 +196,8 @@ pub fn encode(out: []u8, object: ObjectId, opcode: u16, args: []const Arg) void 
         switch (arg) {
             .int => |v| putWord(out, &pos, @bitCast(v)),
             .uint => |v| putWord(out, &pos, v),
-            .fixed => |v| putWord(out, &pos, @bitCast(@intFromEnum(v))),
-            .object, .new_id => |v| putWord(out, &pos, @intFromEnum(v)),
+            .fixed => |v| putWord(out, &pos, @bitCast(@backingInt(v))),
+            .object, .new_id => |v| putWord(out, &pos, @backingInt(v)),
             .string => |s| if (s) |str| {
                 putWord(out, &pos, @intCast(str.len + 1));
                 putBytes(out, &pos, str[0 .. str.len + 1]);
@@ -243,14 +243,14 @@ pub fn decodeArgs(
         arg.* = switch (spec.kind) {
             .int => .{ .int = @bitCast(try takeWord(payload, &pos)) },
             .uint => .{ .uint = try takeWord(payload, &pos) },
-            .fixed => .{ .fixed = @enumFromInt(@as(i32, @bitCast(try takeWord(payload, &pos)))) },
+            .fixed => .{ .fixed = @fromBackingInt(@as(i32, @bitCast(try takeWord(payload, &pos)))) },
             .object => blk: {
-                const id: ObjectId = @enumFromInt(try takeWord(payload, &pos));
+                const id: ObjectId = @fromBackingInt(try takeWord(payload, &pos));
                 if (id == .null and !spec.nullable) return error.NullArgument;
                 break :blk .{ .object = id };
             },
             .new_id => blk: {
-                const id: ObjectId = @enumFromInt(try takeWord(payload, &pos));
+                const id: ObjectId = @fromBackingInt(try takeWord(payload, &pos));
                 if (id == .null) return error.NullArgument;
                 break :blk .{ .new_id = id };
             },
@@ -302,10 +302,10 @@ const testing = std.testing;
 fn roundTrip(specs: []const Interface.Arg, args: []const Arg, fds: []const Fd) !void {
     const size = try encodedSize(specs, args);
     var buf: [max_message_size]u8 = undefined;
-    encode(buf[0..size], @enumFromInt(7), 3, args);
+    encode(buf[0..size], @fromBackingInt(7), 3, args);
 
     const header = Header.decode(buf[0..header_size]);
-    try testing.expectEqual(@as(ObjectId, @enumFromInt(7)), header.object);
+    try testing.expectEqual(@as(ObjectId, @fromBackingInt(7)), header.object);
     try testing.expectEqual(@as(u16, 3), header.opcode);
     try testing.expectEqual(size, header.size);
 
@@ -338,7 +338,7 @@ test "every kind survives a round trip" {
         .{ .uint = 0xdead_beef },
         .{ .fixed = Fixed.fromDouble(-1.5) },
         .{ .object = .null },
-        .{ .new_id = @enumFromInt(42) },
+        .{ .new_id = @fromBackingInt(42) },
         .{ .fd = 9 },
         .{ .string = "wl_compositor" },
         .{ .array = &.{ 1, 2, 3, 4, 5 } },
@@ -371,13 +371,13 @@ test "arrays at every padding" {
 test "the header matches the specification's example" {
     // Object 1, opcode 1 (get_registry), 12 bytes long.
     var bytes: [12]u8 = undefined;
-    encode(&bytes, .display, 1, &.{.{ .new_id = @enumFromInt(2) }});
+    encode(&bytes, .display, 1, &.{.{ .new_id = @fromBackingInt(2) }});
     const words: [3]u32 = @bitCast(bytes);
     try testing.expectEqualSlices(u32, &.{ 1, 12 << 16 | 1, 2 }, &words);
 }
 
 test "a message too large to send is refused" {
-    const big = [_]u8{'x'} ** (max_message_size - header_size - 4 + 1);
+    const big: [max_message_size - header_size - 4 + 1]u8 = @splat('x');
     try testing.expectError(error.MessageTooLarge, encodedSize(
         &.{.{ .kind = .array }},
         &.{.{ .array = &big }},
@@ -420,7 +420,7 @@ test "truncated and overlong payloads are refused" {
 test "fixed point" {
     try testing.expectEqual(@as(f64, 1.5), Fixed.fromDouble(1.5).toDouble());
     try testing.expectEqual(@as(i32, -2), Fixed.fromDouble(-2.75).toInt());
-    try testing.expectEqual(@as(i32, 256 * 10), @intFromEnum(Fixed.fromInt(10)));
-    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), @intFromEnum(Fixed.fromDouble(1e300)));
-    try testing.expectEqual(@as(i32, 0), @intFromEnum(Fixed.fromDouble(std.math.nan(f64))));
+    try testing.expectEqual(@as(i32, 256 * 10), @backingInt(Fixed.fromInt(10)));
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), @backingInt(Fixed.fromDouble(1e300)));
+    try testing.expectEqual(@as(i32, 0), @backingInt(Fixed.fromDouble(std.math.nan(f64))));
 }

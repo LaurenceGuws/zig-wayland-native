@@ -109,7 +109,7 @@ test "events come out typed" {
     try s.feed(try event(&buf, registry.id, &wl.Registry.interface, 0, &.{
         .{ .uint = 9 }, .{ .string = "wl_output" }, .{ .uint = 4 },
     }));
-    try s.feed(try event(&buf, shm.id, &wl.Shm.interface, 0, &.{.{ .uint = @intFromEnum(wl.Shm.Format.xrgb8888) }}));
+    try s.feed(try event(&buf, shm.id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }}));
     try s.feed(try event(&buf, shm.id, &wl.Shm.interface, 0, &.{.{ .uint = 0x3432_5258 }}));
     try s.feed(try event(&buf, seat.id, &wl.Seat.interface, 0, &.{.{ .uint = 0b101 }}));
 
@@ -123,7 +123,7 @@ test "events come out typed" {
     // The enums are open: a format these bindings have never heard of is
     // still a format, not a crash.
     const other = try wl.Shm.Event.decode((try s.nextEvent()).?);
-    try testing.expectEqual(@as(u32, 0x3432_5258), @intFromEnum(other.format.format));
+    try testing.expectEqual(@as(u32, 0x3432_5258), @backingInt(other.format.format));
 
     const caps = (try wl.Seat.Event.decode((try s.nextEvent()).?)).capabilities.capabilities;
     try testing.expect(caps.pointer and !caps.keyboard and caps.touch);
@@ -142,7 +142,7 @@ test "requests with enums, bitfields, objects and file descriptors" {
     var batch = s.pending();
     try testing.expectEqualSlices(protocol.Fd, &.{42}, batch.fds);
     // The descriptor is not in the bytes: new id, then size.
-    try expectWords(&.{ @intFromEnum(shm.id), 16 << 16 | 0, @intFromEnum(pool.id), 4096 }, batch.bytes);
+    try expectWords(&.{ @backingInt(shm.id), 16 << 16 | 0, @backingInt(pool.id), 4096 }, batch.bytes);
     s.consumed(batch.bytes.len, batch.fds.len);
 
     const buffer = try pool.createBuffer(&s, 0, 16, 16, 64, .argb8888);
@@ -152,24 +152,24 @@ test "requests with enums, bitfields, objects and file descriptors" {
     const xdg_surface = try wm_base.getXdgSurface(&s, surface);
     const toplevel = try xdg_surface.getToplevel(&s);
     try toplevel.setTitle(&s, "hello");
-    try toplevel.resize(&s, .{ .id = @enumFromInt(9) }, 1, .bottom_right);
+    try toplevel.resize(&s, .{ .id = @fromBackingInt(9) }, 1, .bottom_right);
     batch = s.pending();
 
     var offset: usize = 0;
     const create_buffer = words(batch.bytes[offset..][0..32]);
-    try testing.expectEqual(@intFromEnum(wl.Shm.Format.argb8888), create_buffer[7]);
+    try testing.expectEqual(@backingInt(wl.Shm.Format.argb8888), create_buffer[7]);
     offset += 32 + 12;
     const attach = words(batch.bytes[offset..][0..20]);
-    try testing.expectEqual(@intFromEnum(buffer.id), attach[2]);
+    try testing.expectEqual(@backingInt(buffer.id), attach[2]);
     offset += 20;
     const detach = words(batch.bytes[offset..][0..20]);
     try testing.expectEqual(@as(u32, 0), detach[2]);
     offset += 20 + 16 + 12;
     const title = batch.bytes[offset..][0..20];
-    try expectWords(&.{ @intFromEnum(toplevel.id), 20 << 16 | 2, 6 }, title[0..12]);
+    try expectWords(&.{ @backingInt(toplevel.id), 20 << 16 | 2, 6 }, title[0..12]);
     try testing.expectEqualStrings("hello\x00\x00\x00", title[12..20]);
     offset += 20;
-    try expectWords(&.{ 9, 1, @intFromEnum(xdg.Toplevel.ResizeEdge.bottom_right) }, batch.bytes[offset + 8 ..][0..12]);
+    try expectWords(&.{ 9, 1, @backingInt(xdg.Toplevel.ResizeEdge.bottom_right) }, batch.bytes[offset + 8 ..][0..12]);
     try testing.expectEqual(batch.bytes.len, offset + 20);
 }
 
@@ -185,7 +185,7 @@ test "xdg-shell's handshake" {
     s.consumed(s.pending().bytes.len, 0);
 
     try s.feed(try event(&buf, wm_base.id, &xdg.WmBase.interface, 0, &.{.{ .uint = 77 }}));
-    var states: [2]u32 = .{ @intFromEnum(xdg.Toplevel.State.maximized), @intFromEnum(xdg.Toplevel.State.activated) };
+    var states: [2]u32 = .{ @backingInt(xdg.Toplevel.State.maximized), @backingInt(xdg.Toplevel.State.activated) };
     try s.feed(try event(&buf, toplevel.id, &xdg.Toplevel.interface, 0, &.{
         .{ .int = 800 }, .{ .int = 600 }, .{ .array = std.mem.sliceAsBytes(&states) },
     }));
@@ -202,8 +202,8 @@ test "xdg-shell's handshake" {
     try xdg_surface.ackConfigure(&s, surface_configure.configure.serial);
 
     try expectWords(&.{
-        @intFromEnum(wm_base.id),     12 << 16 | 3, 77,
-        @intFromEnum(xdg_surface.id), 12 << 16 | 4, 5,
+        @backingInt(wm_base.id),     12 << 16 | 3, 77,
+        @backingInt(xdg_surface.id), 12 << 16 | 4, 5,
     }, s.pending().bytes);
 }
 
@@ -220,7 +220,7 @@ test "a destroyed object's id waits for delete_id" {
     const next = try compositor.createRegion(&s);
     try testing.expect(next.id != region.id);
 
-    try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @intFromEnum(region.id) }}));
+    try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(region.id) }}));
     try testing.expectEqual(@as(?protocol.Message, null), try s.nextEvent());
     try testing.expectEqual(region.id, (try compositor.createRegion(&s)).id);
 }

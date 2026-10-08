@@ -38,7 +38,7 @@ pub const Format = enum(u32) {
         return switch (f) {
             .argb8888 => 0,
             .xrgb8888 => 1,
-            else => @intFromEnum(f),
+            else => @backingInt(f),
         };
     }
 
@@ -47,7 +47,7 @@ pub const Format = enum(u32) {
         return switch (value) {
             0 => .argb8888,
             1 => .xrgb8888,
-            else => @enumFromInt(value),
+            else => @fromBackingInt(value),
         };
     }
 
@@ -66,7 +66,7 @@ pub const Format = enum(u32) {
     }
 
     pub fn format(f: Format, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const code: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @intFromEnum(f)));
+        const code: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @backingInt(f)));
         for (code) |c| try w.writeByte(if (std.ascii.isPrint(c)) c else '?');
     }
 };

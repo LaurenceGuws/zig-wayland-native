@@ -50,7 +50,7 @@ test "a round trip delivers the globals" {
     try p.send(registry.id, &wl.Registry.interface, 0, &.{ .{ .uint = 1 }, .{ .string = "wl_compositor" }, .{ .uint = 6 } }, &.{});
     try p.send(registry.id, &wl.Registry.interface, 0, &.{ .{ .uint = 2 }, .{ .string = "wl_shm" }, .{ .uint = 2 } }, &.{});
     try p.send(registry.id, &wl.Registry.interface, 1, &.{.{ .uint = 1 }}, &.{});
-    try p.send(@enumFromInt(3), &wl.Callback.interface, 0, &.{.{ .uint = 0 }}, &.{});
+    try p.send(@fromBackingInt(3), &wl.Callback.interface, 0, &.{.{ .uint = 0 }}, &.{});
     try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = 3 }}, &.{});
     try p.conn.roundtrip();
 
@@ -100,7 +100,7 @@ test "a file descriptor from the compositor reaches the listener" {
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
     try testing.expectEqual(@as(usize, 6), linux.write(pipe[1], "keymap", 6));
     _ = linux.close(pipe[1]);
-    try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @intFromEnum(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
+    try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
     // The client has its own copy now.
     _ = linux.close(pipe[0]);
 

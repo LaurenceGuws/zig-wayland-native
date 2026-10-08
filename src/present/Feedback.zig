@@ -223,7 +223,7 @@ fn readTable(f: *Feedback, fd: linux.fd_t, size: u32) !void {
         for (table, 0..) |*entry, i| {
             const raw = bytes[i * entry_size ..][0..entry_size];
             entry.* = .{
-                .format = @enumFromInt(std.mem.readInt(u32, raw[0..4], endian)),
+                .format = @fromBackingInt(std.mem.readInt(u32, raw[0..4], endian)),
                 .modifier = std.mem.readInt(u64, raw[8..16], endian),
             };
         }

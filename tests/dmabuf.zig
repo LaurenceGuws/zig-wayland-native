@@ -26,7 +26,7 @@ fn formatTable(entries: []const present.Feedback.FormatModifier) !Fd {
     const fd: Fd = @intCast(linux.memfd_create("format-table", linux.MFD.CLOEXEC));
     var bytes: [16 * 8]u8 = @splat(0);
     for (entries, 0..) |e, i| {
-        std.mem.writeInt(u32, bytes[i * 16 ..][0..4], @intFromEnum(e.format), endian);
+        std.mem.writeInt(u32, bytes[i * 16 ..][0..4], @backingInt(e.format), endian);
         std.mem.writeInt(u64, bytes[i * 16 + 8 ..][0..8], e.modifier, endian);
     }
     try testing.expectEqual(entries.len * 16, linux.write(fd, &bytes, entries.len * 16));
@@ -163,9 +163,9 @@ test "a version 3 compositor's modifier events, and no main device" {
 
     const I = zwp.LinuxDmabufV1.interface;
     // The deprecated format event is ignored from version 3 on.
-    try s.p.send(s.object.id, &I, 0, &.{.{ .uint = @intFromEnum(Format.abgr8888) }}, &.{});
-    try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @intFromEnum(Format.xrgb8888) }, .{ .uint = 0x0100_0000 }, .{ .uint = 1 } }, &.{});
-    try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @intFromEnum(Format.xrgb8888) }, .{ .uint = 0 }, .{ .uint = 0 } }, &.{});
+    try s.p.send(s.object.id, &I, 0, &.{.{ .uint = @backingInt(Format.abgr8888) }}, &.{});
+    try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @backingInt(Format.xrgb8888) }, .{ .uint = 0x0100_0000 }, .{ .uint = 1 } }, &.{});
+    try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @backingInt(Format.xrgb8888) }, .{ .uint = 0 }, .{ .uint = 0 } }, &.{});
     while (!s.dmabuf.supports(.xrgb8888) or (try countModifiers(s.dmabuf, .xrgb8888)) < 2) _ = try s.p.conn.dispatch();
 
     try testing.expectEqual(@as(?u64, null), s.dmabuf.mainDevice());
@@ -258,7 +258,7 @@ test "a dma-buf becomes a wl_buffer through the params object" {
     // The compositor's answer is written before it is asked for; it waits
     // in the socket.
     const params = try nextId(&s);
-    const new_buffer: protocol.ObjectId = @enumFromInt(protocol.ObjectId.server_start);
+    const new_buffer: protocol.ObjectId = @fromBackingInt(protocol.ObjectId.server_start);
     try s.p.send(params, &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = new_buffer }}, &.{});
 
     const buffer = (try pool.acquire(64, 32, .xrgb8888)).?;
@@ -284,12 +284,12 @@ test "a dma-buf becomes a wl_buffer through the params object" {
     // then low, create, and the params object destroyed once answered.
     try testing.expectEqual(s.object.id, sent[0].object);
     try testing.expectEqual(@as(u16, 1), sent[0].opcode);
-    try testing.expectEqualSlices(u32, &.{@intFromEnum(params)}, sent[0].words);
+    try testing.expectEqualSlices(u32, &.{@backingInt(params)}, sent[0].words);
     try testing.expectEqual(params, sent[1].object);
     try testing.expectEqualSlices(u32, &.{ 0, 0, 256, 0x0100_0000, 1 }, sent[1].words);
     try testing.expectEqualSlices(u32, &.{ 1, 4096, 64, 0x0100_0000, 1 }, sent[2].words);
     try testing.expectEqual(@as(u16, 2), sent[3].opcode);
-    try testing.expectEqualSlices(u32, &.{ 64, 32, @intFromEnum(Format.xrgb8888), 0 }, sent[3].words);
+    try testing.expectEqualSlices(u32, &.{ 64, 32, @backingInt(Format.xrgb8888), 0 }, sent[3].words);
     try testing.expectEqual(params, sent[4].object);
     try testing.expectEqual(@as(u16, 0), sent[4].opcode);
 
@@ -302,7 +302,7 @@ test "a dma-buf becomes a wl_buffer through the params object" {
 
     fake.freeRequests(try s.p.requests(null));
     const next_params = try nextId(&s);
-    try s.p.send(next_params, &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = @enumFromInt(protocol.ObjectId.server_start + 1) }}, &.{});
+    try s.p.send(next_params, &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = @fromBackingInt(protocol.ObjectId.server_start + 1) }}, &.{});
     _ = (try pool.acquire(128, 32, .xrgb8888)).?;
     try testing.expectEqual(@as(usize, 1), gpu.freed);
     try testing.expectEqual(@as(usize, 1), pool.count());
@@ -345,7 +345,7 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
     const presenter: *present.Presenter = try .create(testing.allocator, &s.p.conn, s.surface);
     defer presenter.destroy();
 
-    const new_buffer: protocol.ObjectId = @enumFromInt(protocol.ObjectId.server_start);
+    const new_buffer: protocol.ObjectId = @fromBackingInt(protocol.ObjectId.server_start);
     try s.p.send(try nextId(&s), &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = new_buffer }}, &.{});
     const buffer = (try pool.acquire(16, 16, .xrgb8888)).?;
 
@@ -381,10 +381,10 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
     var saw_release = false;
     for (sent) |r| {
         if (r.object == sync_surface.id and r.opcode == 1) {
-            try testing.expectEqualSlices(u32, &.{ @intFromEnum(timeline.object.id), 1, 2 }, r.words);
+            try testing.expectEqualSlices(u32, &.{ @backingInt(timeline.object.id), 1, 2 }, r.words);
             saw_acquire = true;
         } else if (r.object == sync_surface.id and r.opcode == 2) {
-            try testing.expectEqualSlices(u32, &.{ @intFromEnum(timeline.object.id), 1, 3 }, r.words);
+            try testing.expectEqualSlices(u32, &.{ @backingInt(timeline.object.id), 1, 3 }, r.words);
             saw_release = true;
         } else if (r.object == s.surface.id and r.opcode == 6) {
             // The points come before the commit they belong to.

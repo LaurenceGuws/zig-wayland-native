@@ -2,11 +2,11 @@
     .name = .wayland,
     .version = "0.2.0",
     .fingerprint = 0xa8d655e542f9371, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zxml = .{
-            .url = "git+https://git.jcollie.dev/jeff/zxml.git#cfbda2e23d78d55ce0e4b61e8ce8f1aee64a57f4",
-            .hash = "zxml-0.0.0-JUQ_3ZzFAwBbkY9YvELURU5yFM7cLH59_W9TJaQy7Tvn",
+            .url = "git+https://git.jcollie.dev/jeff/zxml.git#5ed321016b104cbfc8f6ea24edf96bf5be4a40a4",
+            .hash = "zxml-0.2.0-JUQ_3VWSBACHDuQEBRk261c8VU2k49kO5Cf4pIeJhzEo",
         },
         .wayland_xml = .{
             .url = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz",

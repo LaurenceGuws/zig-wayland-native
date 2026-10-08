@@ -90,7 +90,7 @@ test "formats are collected from wl_shm" {
     try testing.expect(s.shm.supports(.abgr8888));
 
     try testing.expectError(error.UnsupportedFormat, s.pool.acquire(8, 8, .rgb565));
-    try testing.expectError(error.UnsupportedFormat, s.pool.acquire(8, 8, @enumFromInt(present.fourcc("NV12"))));
+    try testing.expectError(error.UnsupportedFormat, s.pool.acquire(8, 8, @fromBackingInt(present.fourcc("NV12"))));
     try testing.expectError(error.InvalidSize, s.pool.acquire(0, 8, .xrgb8888));
 }
 
@@ -206,7 +206,7 @@ test "damage and scale reach the surface" {
     // frame, attach, set_buffer_scale, damage_buffer twice, commit.
     try testing.expectEqual(@as(usize, 6), r.len);
     for (r, [_]u16{ 3, 1, 8, 9, 9, 6 }) |req, opcode| try testing.expectEqual(opcode, req.opcode);
-    try testing.expectEqualSlices(u32, &.{ @intFromEnum(a.wl_buffer.id), 0, 0 }, r[1].words);
+    try testing.expectEqualSlices(u32, &.{ @backingInt(a.wl_buffer.id), 0, 0 }, r[1].words);
     try testing.expectEqualSlices(u32, &.{2}, r[2].words);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, r[3].words);
     try testing.expectEqualSlices(u32, &.{ 10, 0, 5, 5 }, r[4].words);

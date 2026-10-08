@@ -139,11 +139,11 @@ fn onDmabufEvent(d: *Dmabuf, _: *Connection, _: zwp.LinuxDmabufV1, event: zwp.Li
         // From version 3 the same formats come again with their modifiers,
         // so these are only worth anything before it.
         .format => |f| if (d.version < 3) try d.default.addLegacy(.{
-            .format = @enumFromInt(f.format),
+            .format = @fromBackingInt(f.format),
             .modifier = format_.modifier.invalid,
         }),
         .modifier => |m| try d.default.addLegacy(.{
-            .format = @enumFromInt(m.format),
+            .format = @fromBackingInt(m.format),
             .modifier = @as(u64, m.modifier_hi) << 32 | m.modifier_lo,
         }),
     }

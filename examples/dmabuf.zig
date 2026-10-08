@@ -196,7 +196,7 @@ const DrmSyncobj = struct {
         var fallback: ?linux.fd_t = null;
         for (128..192) |minor| {
             var path_buf: [32]u8 = undefined;
-            const path = try std.fmt.bufPrintZ(&path_buf, "/dev/dri/renderD{d}", .{minor});
+            const path = try std.fmt.bufPrintSentinel(&path_buf, "/dev/dri/renderD{d}", .{minor}, 0);
             const rc = linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
             if (std.posix.errno(rc) != .SUCCESS) continue;
             const fd: linux.fd_t = @intCast(rc);

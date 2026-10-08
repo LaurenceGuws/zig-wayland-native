@@ -300,7 +300,7 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
 
     const s = &pool.conn.session;
     const shm_pool = try shm.shm.createPool(s, fd, @intCast(size));
-    const wl_buffer = try shm_pool.createBuffer(s, 0, @intCast(width), @intCast(height), @intCast(aligned), @enumFromInt(format.toShm()));
+    const wl_buffer = try shm_pool.createBuffer(s, 0, @intCast(width), @intCast(height), @intCast(aligned), @fromBackingInt(format.toShm()));
     try shm_pool.destroy(s);
     try pool.conn.flush();
 
@@ -349,7 +349,7 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     for (allocation.planeSlice(), 0..) |plane, i| {
         try params.add(s, plane.fd, @intCast(i), plane.offset, plane.stride, hi, lo);
     }
-    try params.create(s, @intCast(width), @intCast(height), @intFromEnum(format), .{});
+    try params.create(s, @intCast(width), @intCast(height), @backingInt(format), .{});
     try pool.conn.flush();
     while (result == .pending) _ = try pool.conn.dispatch();
 

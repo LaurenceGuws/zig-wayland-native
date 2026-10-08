@@ -50,7 +50,7 @@ pub fn supports(s: *const Shm, format: Format) bool {
 fn onShmEvent(s: *Shm, _: *Connection, _: wl.Shm, event: wl.Shm.Event) !void {
     switch (event) {
         .format => |f| {
-            const format = Format.fromShm(@intFromEnum(f.format));
+            const format = Format.fromShm(@backingInt(f.format));
             if (std.mem.findScalar(Format, s.formats.items, format) == null)
                 try s.formats.append(s.gpa, format);
         },

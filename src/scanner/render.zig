@@ -50,8 +50,8 @@ pub fn render(gpa: Allocator, protocols: []const model.Protocol, diagnostic: ?*D
     r.index(protocols) catch |e| return r.propagate(e);
     r.file(protocols) catch |e| return r.propagate(e);
 
-    const source = try arena.dupeZ(u8, out.written());
-    var tree = try std.zig.Ast.parse(gpa, source, .zig);
+    const source = try arena.dupeSentinel(u8, out.written(), 0);
+    var tree = try std.zig.Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
     if (tree.errors.len > 0) {
         // The generator itself is wrong. Say where, so it can be fixed.
@@ -62,7 +62,7 @@ pub fn render(gpa: Allocator, protocols: []const model.Protocol, diagnostic: ?*D
     }
     const formatted = try tree.renderAlloc(gpa);
     defer gpa.free(formatted);
-    return gpa.dupeZ(u8, formatted);
+    return gpa.dupeSentinel(u8, formatted, 0);
 }
 
 /// Where one interface ended up.
@@ -155,14 +155,14 @@ const Renderer = struct {
         \\test "every binding is analyzed" {
         \\    const walk = struct {
         \\        fn walk(comptime T: type) void {
-        \\            inline for (comptime @import("std").meta.declarations(T)) |decl| {
-        \\                if (@TypeOf(@field(T, decl.name)) == type) {
-        \\                    switch (@typeInfo(@field(T, decl.name))) {
-        \\                        .@"struct", .@"union", .@"enum" => walk(@field(T, decl.name)),
+        \\            inline for (comptime @import("std").meta.declarations(T)) |name| {
+        \\                if (@TypeOf(@field(T, name)) == type) {
+        \\                    switch (@typeInfo(@field(T, name))) {
+        \\                        .@"struct", .@"union", .@"enum" => walk(@field(T, name)),
         \\                        else => {},
         \\                    }
         \\                }
-        \\                _ = &@field(T, decl.name);
+        \\                _ = &@field(T, name);
         \\            }
         \\        }
         \\    }.walk;
@@ -385,7 +385,7 @@ const Renderer = struct {
             if (e.bitfield) {
                 try w.print("@bitCast({s})", .{raw});
             } else {
-                try w.print("@enumFromInt({s})", .{raw});
+                try w.print("@fromBackingInt({s})", .{raw});
             }
             return;
         }
@@ -454,7 +454,7 @@ const Renderer = struct {
                 const value = if (e.bitfield)
                     try std.fmt.allocPrint(r.arena, "@as(u32, @bitCast({f}))", .{id})
                 else
-                    try std.fmt.allocPrint(r.arena, "@intFromEnum({f})", .{id});
+                    try std.fmt.allocPrint(r.arena, "@backingInt({f})", .{id});
                 if (a.type == .int) {
                     try w.print(".{{ .int = @bitCast({s}) }},", .{value});
                 } else {
@@ -718,7 +718,7 @@ test "a small protocol renders as expected" {
         \\            errdefer session.forget(id);
         \\            try session.request(self.id, 0, &.{
         \\                .{ .new_id = id },
-        \\                .{ .uint = @intFromEnum(mode) },
+        \\                .{ .uint = @backingInt(mode) },
         \\                .{ .object = protocol.objectId(other) },
         \\            });
         \\            return .{ .id = id };
@@ -735,14 +735,14 @@ test "a small protocol renders as expected" {
         \\test "every binding is analyzed" {
         \\    const walk = struct {
         \\        fn walk(comptime T: type) void {
-        \\            inline for (comptime @import("std").meta.declarations(T)) |decl| {
-        \\                if (@TypeOf(@field(T, decl.name)) == type) {
-        \\                    switch (@typeInfo(@field(T, decl.name))) {
-        \\                        .@"struct", .@"union", .@"enum" => walk(@field(T, decl.name)),
+        \\            inline for (comptime @import("std").meta.declarations(T)) |name| {
+        \\                if (@TypeOf(@field(T, name)) == type) {
+        \\                    switch (@typeInfo(@field(T, name))) {
+        \\                        .@"struct", .@"union", .@"enum" => walk(@field(T, name)),
         \\                        else => {},
         \\                    }
         \\                }
-        \\                _ = &@field(T, decl.name);
+        \\                _ = &@field(T, name);
         \\            }
         \\        }
         \\    }.walk;

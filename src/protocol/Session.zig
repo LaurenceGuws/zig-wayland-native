@@ -424,7 +424,7 @@ fn decodeNext(s: *Session) EventError!?Message {
                     };
                     return error.ProtocolError;
                 },
-                core.display_event.delete_id => try s.objects.release(s.gpa, @enumFromInt(args[0].uint)),
+                core.display_event.delete_id => try s.objects.release(s.gpa, @fromBackingInt(args[0].uint)),
                 else => unreachable,
             }
             continue;
@@ -534,16 +534,16 @@ test "events come out whole however the bytes are split" {
     var buf: [256]u8 = undefined;
     var stream: std.ArrayList(u8) = .empty;
     defer stream.deinit(testing.allocator);
-    try stream.appendSlice(testing.allocator, try event(&buf, @enumFromInt(2), &core.registry, 0, &.{
+    try stream.appendSlice(testing.allocator, try event(&buf, @fromBackingInt(2), &core.registry, 0, &.{
         .{ .uint = 7 }, .{ .string = "wl_compositor" }, .{ .uint = 6 },
     }));
-    try stream.appendSlice(testing.allocator, try event(&buf, @enumFromInt(2), &core.registry, 1, &.{.{ .uint = 7 }}));
+    try stream.appendSlice(testing.allocator, try event(&buf, @fromBackingInt(2), &core.registry, 1, &.{.{ .uint = 7 }}));
 
     for (0..stream.items.len + 1) |split| {
         var s: Session = try .init(testing.allocator);
         defer s.deinit();
         const registry = try s.newChild(.display, &core.registry);
-        try testing.expectEqual(@as(u32, 2), @intFromEnum(registry));
+        try testing.expectEqual(@as(u32, 2), @backingInt(registry));
 
         try s.feed(stream.items[0..split]);
         var seen: usize = 0;
@@ -589,7 +589,7 @@ test "events for a destroyed object are skipped, and their descriptors kept to c
 
     // The id is still taken until the server lets go of it.
     try testing.expect(obj != try s.newId(&test_iface, 1));
-    try s.feed(try event(&buf, .display, &core.display, core.display_event.delete_id, &.{.{ .uint = @intFromEnum(obj) }}));
+    try s.feed(try event(&buf, .display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(obj) }}));
     try testing.expectEqual(@as(?Message, null), try s.nextEvent());
     try testing.expectEqual(obj, try s.newId(&test_iface, 1));
 }
@@ -598,7 +598,7 @@ test "an id the client never heard of is skipped" {
     var buf: [64]u8 = undefined;
     var s: Session = try .init(testing.allocator);
     defer s.deinit();
-    try s.feed(try event(&buf, @enumFromInt(99), &core.registry, 1, &.{.{ .uint = 1 }}));
+    try s.feed(try event(&buf, @fromBackingInt(99), &core.registry, 1, &.{.{ .uint = 1 }}));
     try testing.expectEqual(@as(?Message, null), try s.nextEvent());
     try testing.expectEqual(@as(usize, 0), s.in.items.len - s.in_head);
 }
@@ -608,8 +608,8 @@ test "objects the server creates are recorded, even for a zombie" {
     var s: Session = try .init(testing.allocator);
     defer s.deinit();
     const obj = try s.newId(&test_iface, 2);
-    const first: ObjectId = @enumFromInt(ObjectId.server_start);
-    const second: ObjectId = @enumFromInt(ObjectId.server_start + 1);
+    const first: ObjectId = @fromBackingInt(ObjectId.server_start);
+    const second: ObjectId = @fromBackingInt(ObjectId.server_start + 1);
 
     try s.feed(try event(&buf, obj, &test_iface, 1, &.{.{ .new_id = first }}));
     const msg = (try s.nextEvent()).?;
@@ -633,7 +633,7 @@ test "a server id out of sequence fails the session" {
     var s: Session = try .init(testing.allocator);
     defer s.deinit();
     const obj = try s.newId(&test_iface, 1);
-    try s.feed(try event(&buf, obj, &test_iface, 1, &.{.{ .new_id = @enumFromInt(0xffff_ffff) }}));
+    try s.feed(try event(&buf, obj, &test_iface, 1, &.{.{ .new_id = @fromBackingInt(0xffff_ffff) }}));
     try testing.expectError(error.InvalidNewId, s.nextEvent());
     try testing.expectError(error.InvalidNewId, s.nextEvent());
     try testing.expectError(error.SessionFailed, s.request(obj, 2, &.{}));

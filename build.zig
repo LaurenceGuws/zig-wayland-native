@@ -287,7 +287,7 @@ pub fn build(b: *std.Build) void {
         });
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
-        if (b.args) |args| run.addArgs(args);
+        run.addPassthruArgs();
         const run_step = b.step(b.fmt("run-{s}", .{name}), b.fmt("Run the {s} example", .{name}));
         run_step.dependOn(&run.step);
         check_step.dependOn(&exe.step);
@@ -299,9 +299,11 @@ pub fn build(b: *std.Build) void {
     // module is built as a library purely to get at it, one bundle per module
     // under zig-out/docs, with an index linking them.
 
-    const install_index = b.addInstallFile(b.path("tools/docs_index.html"), "docs/index.html");
-    const docs_step = b.step("docs", "Build the API documentation into zig-out/docs");
-    docs_step.dependOn(&install_index.step);
+    // The bundles and the index are gathered into one directory first, so
+    // that the docs server can be handed it: 0.17 cannot name an install
+    // path while configuring.
+    const docs_tree = b.addWriteFiles();
+    _ = docs_tree.addCopyFile(b.path("tools/docs_index.html"), "index.html");
     for ([_]struct { []const u8, *std.Build.Module }{
         .{ "scanner", scanner },
         .{ "protocol", protocol },
@@ -310,13 +312,15 @@ pub fn build(b: *std.Build) void {
     }) |entry| {
         const name, const module = entry;
         const library = b.addLibrary(.{ .name = name, .root_module = module });
-        const install_docs = b.addInstallDirectory(.{
-            .source_dir = library.getEmittedDocs(),
-            .install_dir = .prefix,
-            .install_subdir = b.fmt("docs/{s}", .{name}),
-        });
-        docs_step.dependOn(&install_docs.step);
+        _ = docs_tree.addCopyDirectory(library.getEmittedDocs(), name, .{});
     }
+    const install_docs = b.addInstallDirectory(.{
+        .source_dir = docs_tree.getDirectory(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    const docs_step = b.step("docs", "Build the API documentation into zig-out/docs");
+    docs_step.dependOn(&install_docs.step);
 
     // That viewer fetches `sources.tar` and `main.wasm` at runtime, which a
     // browser refuses to do from a `file://` page, so reading the docs
@@ -335,8 +339,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_docs_server = b.addRunArtifact(docs_server);
-    run_docs_server.step.dependOn(docs_step);
-    run_docs_server.addArg(b.getInstallPath(.prefix, "docs"));
+    run_docs_server.addDirectoryArg(docs_tree.getDirectory());
     run_docs_server.addArg(b.fmt("{d}", .{docs_port}));
     // The server runs until interrupted, so its output has to reach the
     // terminal rather than being captured by the build runner.
@@ -362,7 +365,9 @@ pub fn build(b: *std.Build) void {
 /// unstable v5 used the names the stable one later took.
 fn allProtocols(b: *std.Build, dep: *std.Build.Dependency) []const std.Build.LazyPath {
     const io = b.graph.io;
-    var dir = dep.builder.build_root.handle.openDir(io, ".", .{ .iterate = true }) catch |e|
+    // Read while configuring, which needs no `dependOnDirectoryContents`:
+    // the tree is a fetched package, named by the hash of its contents.
+    var dir = dep.builder.root.root_dir.handle.openDir(io, ".", .{ .iterate = true }) catch |e|
         std.debug.panic("cannot open the wayland-protocols tree: {t}", .{e});
     defer dir.close(io);
     var walker = dir.walk(b.allocator) catch @panic("OOM");

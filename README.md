@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # zig-wayland-native
 
-A Wayland client for Zig 0.16 with no libwayland in it: a scanner that turns
+A Wayland client for Zig 0.17 with no libwayland in it: a scanner that turns
 protocol XML into Zig bindings at build time, the wire protocol with the I/O
 taken out, and a client that speaks it over a Unix socket, file descriptors
 and all.
