@@ -18,8 +18,10 @@ where most of the explanation lives, and is published from `main`.
 
 ## Modules
 
-The package is named `wayland` and exports three modules, each depending only
-on the one before it, and builds a fourth against the consumer's bindings.
+The package is named `wayland` and exports three modules: `scanner`, which
+the build runs; `protocol`, which needs nothing but the standard library; and
+`client`, which builds on `protocol`. A fourth, `present`, is built against
+the consumer's own bindings.
 
 | Module | Depends on | What it does |
 | --- | --- | --- |
@@ -28,7 +30,7 @@ on the one before it, and builds a fourth against the consumer's bindings.
 | `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
 | `present` | `client` and the consumer's bindings | Buffers — in shared memory, or dma-bufs from a GPU allocator — that are never handed out while the compositor holds them; a presenter that puts them on a `wl_surface` at the pace of its frame callbacks, with explicit sync if asked; and linux-dmabuf feedback. Linux only |
 
-The bindings the scanner generates are a fourth module, built in the
+The bindings the scanner generates are one more module, built in the
 consumer's own build, which imports only `protocol`. Each interface becomes a
 struct holding an object id: `wl_surface` is `wl.Surface`, `xdg_toplevel` is
 `xdg.Toplevel`. Each has its enums, as open `enum(u32)` types or, for a
@@ -73,6 +75,7 @@ exe.root_module.addImport("wayland-present", wayland.addPresent(b, wayland_dep, 
 and then:
 
 ```zig
+const std = @import("std");
 const Connection = @import("wayland-client").Connection;
 const wl = @import("wayland-protocols").wl;
 
@@ -109,6 +112,9 @@ $ zig build run-window
 $ zig build run-dmabuf
 $ zig build run-dmabuf -- --explicit-sync
 ```
+
+`window` and `dmabuf` run until the window is closed, or take `--frames N`
+to exit once the compositor has N frames.
 
 ### Presenting frames
 
@@ -158,11 +164,12 @@ the bindings, passed to `addProtocols` in `extra`:
 - `present.Dmabuf` takes over a bound `zwp_linux_dmabuf_v1`. From version 4
   it reads the default feedback: the main device, the format table, and the
   tranches of format and modifier pairs in the compositor's order of
-  preference. `modifiers(format)` gives them in that order. A new batch
-  mid-session replaces the old one whole and sets `changed` and calls
-  `on_change`. `surfaceFeedback` gives one surface's own. At version 3 it
-  reads the `modifier` events instead, and `mainDevice()` is null, because
-  such a compositor never says.
+  preference. `modifiers(gpa, format)` gives them in that order, in a slice
+  the caller owns. At version 3 it reads the `modifier` events instead, and
+  `mainDevice()` is null, because such a compositor never says.
+- `present.Feedback` holds one answer: `feedback()` is the default one, and
+  `surfaceFeedback` makes one surface's own. A new batch mid-session
+  replaces the old one whole, sets `changed`, and calls `on_change`.
 - `BufferPool.createDmabuf` takes a `Dmabuf.BufferAllocator`: `allocate` is
   offered the compositor's modifiers for the format and returns up to four
   planes, and `free` gets its handle back when the pool retires the buffer.
@@ -229,7 +236,7 @@ $ zig build test
 $ ./tools/headless.sh
 ```
 
-`zig build test` covers the three modules and the suites beside them:
+`zig build test` runs the modules' own tests and the suites beside them:
 
 - `tests/bindings.zig` drives the generated core and `xdg-shell` bindings
   through a session with no socket, checking requests as the bytes they
@@ -244,13 +251,14 @@ $ ./tools/headless.sh
   and replaced mid-session, the version 3 fallback, the params requests
   byte for byte down to the modifier's split and the plane order, a refused
   buffer, and the rules of explicit sync.
+- The generated bindings themselves, for the default set and for every
+  protocol in the wayland-protocols release at once — the real test of the
+  scanner.
+- The documentation server in `tools/docs_server.zig`.
 
 `present`'s own tests run twice, built against bindings with and without
 linux-dmabuf and linux-drm-syncobj, so that neither configuration can stop
 compiling unnoticed.
-- The generated bindings themselves, for the default set and for every
-  protocol in the wayland-protocols release at once — the real test of the
-  scanner.
 
 Zig analyses only what is referenced, so a binding nobody calls could fail
 to compile unnoticed. Every generated file therefore ends with a test that
@@ -326,6 +334,13 @@ $ rad seed rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
 ```
 
 [radicle]: https://radicle.xyz
+
+## Issues and contributions
+
+Report issues and send pull requests on the Tangled mirror,
+<https://tangled.org/jcollie.dev/zig-wayland-native>.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, and what a
+change is expected to pass.
 
 ## License
 
