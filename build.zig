@@ -114,10 +114,24 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const zxml = b.dependency("zxml", .{ .target = b.graph.host, .optimize = .ReleaseSafe });
-    const wayland_xml = b.dependency("wayland_xml", .{});
-    const wayland_protocols = b.dependency("wayland_protocols", .{});
-    b.addNamedLazyPath("wayland-core", wayland_xml.path("protocol"));
-    b.addNamedLazyPath("wayland-protocols", wayland_protocols.path("."));
+    // Wayland's own sources, for their XML, are lazy: Zig fetches a lazy
+    // dependency only when a build asks for it, but unpacks a package it
+    // finds in the global cache and then fetches that package's eager
+    // dependencies. A program that depends on this package only on Linux
+    // would otherwise fetch them building for Windows, from a cache an
+    // earlier Linux build filled -- and Wayland's tarball holds a symlink
+    // Windows cannot make without Developer Mode, so the build fails.
+    //
+    // On the pass before they are fetched, the paths into them stand on
+    // something that exists, so that everything below can still be
+    // declared; Zig fetches them and runs the build again before any step
+    // is run.
+    const wayland_xml = b.lazyDependency("wayland_xml", .{});
+    const wayland_protocols = b.lazyDependency("wayland_protocols", .{});
+    const core_dir: std.Build.LazyPath = if (wayland_xml) |d| d.path("protocol") else b.path("src");
+    const protocols_dir: std.Build.LazyPath = if (wayland_protocols) |d| d.path(".") else b.path("src");
+    b.addNamedLazyPath("wayland-core", core_dir);
+    b.addNamedLazyPath("wayland-protocols", protocols_dir);
 
     // -- modules -------------------------------------------------------------
     //
@@ -169,8 +183,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(scanner_exe);
 
     const default_xml: []const std.Build.LazyPath = &.{
-        wayland_xml.path("protocol/wayland.xml"),
-        wayland_protocols.path("stable/xdg-shell/xdg-shell.xml"),
+        core_dir.path(b, "wayland.xml"),
+        protocols_dir.path(b, "stable/xdg-shell/xdg-shell.xml"),
     };
     // The bindings the tests and examples use: the default two, and the two
     // that `present`'s dma-buf and explicit sync support need.
@@ -178,8 +192,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .extra = &.{
-            wayland_protocols.path("stable/linux-dmabuf/linux-dmabuf-v1.xml"),
-            wayland_protocols.path("staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"),
+            protocols_dir.path(b, "stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+            protocols_dir.path(b, "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"),
         },
     });
     const present = presentModule(b, b.path("src/present/root.zig"), protocol, client, bindings);
@@ -259,8 +273,8 @@ pub fn build(b: *std.Build) void {
     // which is the real test of the scanner: several hundred interfaces
     // written by many hands, every one of which has to come out as Zig that
     // compiles.
-    const everything = generate(b, scanner_exe, protocol, &.{wayland_xml.path("protocol/wayland.xml")}, .{
-        .extra = allProtocols(b, wayland_protocols),
+    const everything = generate(b, scanner_exe, protocol, &.{core_dir.path(b, "wayland.xml")}, .{
+        .extra = if (wayland_protocols) |d| allProtocols(b, d) else &.{},
         .target = target,
         .optimize = optimize,
     });
