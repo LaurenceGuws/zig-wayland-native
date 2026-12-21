@@ -216,7 +216,7 @@ fn readTable(f: *Feedback, fd: linux.fd_t, size: u32) !void {
     errdefer f.gpa.free(table);
     if (count > 0) {
         const mapped = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        if (std.posix.errno(mapped) != .SUCCESS) return error.FormatTableUnreadable;
+        if (linux.errno(mapped) != .SUCCESS) return error.FormatTableUnreadable;
         const bytes = @as([*]const u8, @ptrFromInt(mapped))[0..size];
         defer _ = linux.munmap(bytes.ptr, bytes.len);
         const endian = @import("builtin").cpu.arch.endian();

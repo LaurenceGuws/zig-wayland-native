@@ -81,7 +81,7 @@ pub const Pair = struct {
                 .flags = 0,
             };
             const rc = linux.recvmsg(p.server, &msg, linux.MSG.CMSG_CLOEXEC);
-            try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
             if (rc == 0) return error.EndOfStream;
             got += rc;
             if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
@@ -106,7 +106,7 @@ pub const Pair = struct {
             .controllen = 0,
             .flags = 0,
         };
-        while (std.posix.errno(linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT)) == .SUCCESS) {}
+        while (linux.errno(linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT)) == .SUCCESS) {}
     }
 
     /// Every request the client has sent and not yet been read, parsed.
@@ -129,7 +129,7 @@ pub const Pair = struct {
                 .flags = 0,
             };
             const rc = linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT | linux.MSG.CMSG_CLOEXEC);
-            if (std.posix.errno(rc) != .SUCCESS or rc == 0) break;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
             try bytes.appendSlice(testing.allocator, buf[0..rc]);
             if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
                 const header: *const linux.cmsghdr = @ptrCast(&control);

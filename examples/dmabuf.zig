@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
         _ = try conn.dispatchPending();
         var poll_fds: [1]linux.pollfd = .{.{ .fd = conn.fd, .events = linux.POLL.IN, .revents = 0 }};
         const ready = linux.poll(&poll_fds, 1, if (drm != null) 5 else -1);
-        if (std.posix.errno(ready) == .SUCCESS and ready > 0) {
+        if (linux.errno(ready) == .SUCCESS and ready > 0) {
             try conn.read();
             _ = try conn.dispatchPending();
         }
@@ -198,10 +198,10 @@ const DrmSyncobj = struct {
             var path_buf: [32]u8 = undefined;
             const path = try std.fmt.bufPrintSentinel(&path_buf, "/dev/dri/renderD{d}", .{minor}, 0);
             const rc = linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-            if (std.posix.errno(rc) != .SUCCESS) continue;
+            if (linux.errno(rc) != .SUCCESS) continue;
             const fd: linux.fd_t = @intCast(rc);
             var st: linux.Statx = undefined;
-            if (main_device) |want| if (std.posix.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{}, &st)) == .SUCCESS and
+            if (main_device) |want| if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{}, &st)) == .SUCCESS and
                 makedev(st.rdev_major, st.rdev_minor) == want)
             {
                 if (fallback) |f| _ = linux.close(f);
@@ -223,7 +223,7 @@ const DrmSyncobj = struct {
 
     fn ioctl(d: *const DrmSyncobj, request: u32, arg: anytype) !void {
         while (true) {
-            switch (std.posix.errno(linux.ioctl(d.fd, request, @intFromPtr(arg)))) {
+            switch (linux.errno(linux.ioctl(d.fd, request, @intFromPtr(arg)))) {
                 .SUCCESS => return,
                 .INTR => continue,
                 else => |e| {
@@ -332,14 +332,14 @@ const Udmabuf = struct {
 
         fn sync(m: *Memory, flags: u64) !void {
             var f = flags;
-            if (std.posix.errno(linux.ioctl(m.dmabuf, sync_ioctl, @intFromPtr(&f))) != .SUCCESS) return error.DmabufSyncFailed;
+            if (linux.errno(linux.ioctl(m.dmabuf, sync_ioctl, @intFromPtr(&f))) != .SUCCESS) return error.DmabufSyncFailed;
         }
     };
 
     fn open() !Udmabuf {
         const rc = linux.open("/dev/udmabuf", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        if (std.posix.errno(rc) != .SUCCESS) {
-            std.log.err("cannot open /dev/udmabuf: {t}", .{std.posix.errno(rc)});
+        if (linux.errno(rc) != .SUCCESS) {
+            std.log.err("cannot open /dev/udmabuf: {t}", .{linux.errno(rc)});
             return error.NoUdmabuf;
         }
         return .{ .device = @intCast(rc) };
@@ -368,21 +368,21 @@ const Udmabuf = struct {
         const size = std.mem.alignForward(usize, @as(usize, stride) * height, std.heap.pageSize());
 
         const memfd_rc = linux.memfd_create("udmabuf", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
-        if (std.posix.errno(memfd_rc) != .SUCCESS) return error.SystemResources;
+        if (linux.errno(memfd_rc) != .SUCCESS) return error.SystemResources;
         const memfd: linux.fd_t = @intCast(memfd_rc);
         errdefer _ = linux.close(memfd);
-        if (std.posix.errno(linux.ftruncate(memfd, @intCast(size))) != .SUCCESS) return error.SystemResources;
+        if (linux.errno(linux.ftruncate(memfd, @intCast(size))) != .SUCCESS) return error.SystemResources;
         // udmabuf insists that the memory cannot shrink out from under it.
-        if (std.posix.errno(linux.fcntl(memfd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK)) != .SUCCESS) return error.SystemResources;
+        if (linux.errno(linux.fcntl(memfd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK)) != .SUCCESS) return error.SystemResources;
 
         var request: Create = .{ .memfd = @intCast(memfd), .flags = flags_cloexec, .offset = 0, .size = size };
         const dmabuf_rc = linux.ioctl(u.device, create_ioctl, @intFromPtr(&request));
-        if (std.posix.errno(dmabuf_rc) != .SUCCESS) return error.UdmabufCreateFailed;
+        if (linux.errno(dmabuf_rc) != .SUCCESS) return error.UdmabufCreateFailed;
         const dmabuf: linux.fd_t = @intCast(dmabuf_rc);
         errdefer _ = linux.close(dmabuf);
 
         const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, memfd, 0);
-        if (std.posix.errno(mapped) != .SUCCESS) return error.SystemResources;
+        if (linux.errno(mapped) != .SUCCESS) return error.SystemResources;
 
         const memory = try std.heap.page_allocator.create(Memory);
         memory.* = .{

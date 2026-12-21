@@ -188,6 +188,15 @@ test "the compositor going away is an error, not a hang" {
     try testing.expectError(error.ConnectionClosed, p.conn.dispatch());
 }
 
+test "sending to a compositor that went away is an error" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    _ = linux.close(p.server);
+    p.server = -1;
+    _ = try (wl.Display{ .id = .display }).sync(&p.conn.session);
+    try testing.expectError(error.ConnectionClosed, p.conn.flush());
+}
+
 test "connecting finds the socket the environment names" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

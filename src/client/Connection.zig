@@ -198,7 +198,7 @@ fn send(c: *Connection, bytes: []const u8, fds: []const Fd) IoError!usize {
     };
     while (true) {
         const rc = linux.sendmsg(c.fd, &msg, linux.MSG.NOSIGNAL);
-        switch (std.posix.errno(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => return rc,
             .INTR => continue,
             .PIPE, .CONNRESET => return error.ConnectionClosed,
@@ -229,7 +229,7 @@ pub fn read(c: *Connection) IoError!void {
     };
     const received = while (true) {
         const rc = linux.recvmsg(c.fd, &msg, linux.MSG.CMSG_CLOEXEC | linux.MSG.NOSIGNAL);
-        switch (std.posix.errno(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => break rc,
             .INTR => continue,
             .CONNRESET => return error.ConnectionClosed,

@@ -118,7 +118,7 @@ test "the pixels drawn are the pixels the compositor maps" {
     try testing.expectEqualSlices(u32, &.{ 0, 64, 32, 256, 1 }, sent[1].words[1..]);
 
     const mapped = linux.mmap(null, 256 * 32, .{ .READ = true }, .{ .TYPE = .SHARED }, fds.items[0], 0);
-    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(mapped));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(mapped));
     const seen: [*]const u8 = @ptrFromInt(mapped);
     defer _ = linux.munmap(seen, 256 * 32);
     try testing.expectEqual(@as(u8, 0xab), seen[0]);

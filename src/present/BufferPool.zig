@@ -281,17 +281,17 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
         return error.InvalidSize;
 
     const rc = linux.memfd_create("wayland-shm", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
-    if (std.posix.errno(rc) != .SUCCESS) return error.SystemResources;
+    if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     const fd: linux.fd_t = @intCast(rc);
     // The descriptor only has to live until the request carrying it is sent.
     defer _ = linux.close(fd);
-    if (std.posix.errno(linux.ftruncate(fd, size)) != .SUCCESS) return error.SystemResources;
+    if (linux.errno(linux.ftruncate(fd, size)) != .SUCCESS) return error.SystemResources;
     // The compositor maps this too; sealing it against shrinking means no
     // client can make it read past the end. Best effort.
     _ = linux.fcntl(fd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK | linux.F.SEAL_SEAL);
 
     const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-    if (std.posix.errno(mapped) != .SUCCESS) return error.SystemResources;
+    if (linux.errno(mapped) != .SUCCESS) return error.SystemResources;
     const memory = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
     errdefer _ = linux.munmap(memory.ptr, memory.len);
 

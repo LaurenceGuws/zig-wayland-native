@@ -239,6 +239,23 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(client_tests).step);
 
+    // The same again with libc linked, as most programs using this are. The
+    // client makes its system calls itself, and with libc linked
+    // `std.posix.errno` reads libc's errno rather than the call's own result,
+    // so a failure misread as a success shows only here.
+    const client_libc_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "client", .module = client },
+            .{ .name = "wayland-protocols", .module = bindings },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(client_libc_tests).step);
+
     // Presentation, with the same fake compositor.
     const present_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tests/present.zig"),
