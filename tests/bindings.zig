@@ -85,6 +85,54 @@ test "binding a global" {
     try testing.expectError(error.UnsupportedVersion, registry.bind(s.requests(), 8, wl.Compositor, 99));
 }
 
+test "delete_id can cancel an exact surface frame callback without done" {
+    var s: Session = try .init(testing.allocator);
+    defer s.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = s.display().stamp };
+    const registry = try display.getRegistry(s.requests());
+    const compositor = try registry.bind(s.requests(), 1, wl.Compositor, 6);
+    const surface = try compositor.createSurface(s.requests());
+    const callback = try surface.frame(s.requests());
+    try testing.expectEqual(@as(?u32, 1), s.versionOf(protocol.handle(callback)));
+    try surface.destroy(s.requests());
+    var buf: [32]u8 = undefined;
+    try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(callback.id) }}));
+    try testing.expect((try s.nextFrame()) != null);
+    try testing.expect(s.versionOf(protocol.handle(callback)) == null);
+    const fresh = try display.sync(s.requests());
+    try testing.expectEqual(callback.id, fresh.id);
+    try testing.expect(callback.stamp != fresh.stamp);
+}
+
+test "wl_fixes destroy_registry retires only the argument after publication" {
+    var s: Session = try .init(testing.allocator);
+    defer s.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = s.display().stamp };
+    const registry = try display.getRegistry(s.requests());
+    const sibling = try display.getRegistry(s.requests());
+    const fixes = try sibling.bind(s.requests(), 5, wl.Fixes, 1);
+    const initial = s.pending();
+    s.consumed(initial.bytes.len, initial.fds.len);
+    // The 12-byte request cannot publish into this bounded queue.
+    const old_limit = s.limits.outgoing_bytes;
+    s.limits.outgoing_bytes = 8;
+    try testing.expectError(error.CapacityExceeded, fixes.destroyRegistry(s.requests(), registry));
+    try testing.expectEqual(@as(?u32, 1), s.versionOf(protocol.handle(registry)));
+    s.limits.outgoing_bytes = old_limit;
+    try fixes.destroyRegistry(s.requests(), registry);
+    try testing.expect(s.versionOf(protocol.handle(registry)) == null);
+    try testing.expectEqual(@as(?u32, 1), s.versionOf(protocol.handle(sibling)));
+    try testing.expectEqual(@as(?u32, 1), s.versionOf(protocol.handle(fixes)));
+    try testing.expectError(error.InvalidObject, registry.bind(s.requests(), 9, wl.Compositor, 1));
+    try expectWords(&.{ @backingInt(fixes.id), 12 << 16 | 1, @backingInt(registry.id) }, s.pending().bytes);
+    var buf: [32]u8 = undefined;
+    try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(registry.id) }}));
+    try testing.expect((try s.nextFrame()) != null);
+    const fresh = try display.getRegistry(s.requests());
+    try testing.expectEqual(registry.id, fresh.id);
+    try testing.expect(registry.stamp != fresh.stamp);
+}
+
 test "a child takes its parent's version" {
     var s: Session = try .init(testing.allocator);
     defer s.deinit();

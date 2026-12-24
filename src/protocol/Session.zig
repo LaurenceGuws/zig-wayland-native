@@ -429,6 +429,19 @@ pub inline fn requestKnown(s: *Session, object: Handle, comptime iface: *const I
     try request_admission.check(RequestResolver{ .session = s }, object, iface, opcode, args, &checked);
     try s.publishRequest(object.id, opcode, sig, &checked.wire_args, &checked.sources, checked.size);
     if (checked.child) |reserved| reserved.info.state = .live;
+    // wl_fixes.destroy_registry is a core protocol exception: its object
+    // argument, not the receiver, is retired by the successful request.
+    // The checked admission proved the exact live registry occurrence.
+    // Keep the zombie until the ordered wl_display.delete_id; no mutation
+    // occurs on queue refusal, and strict live delete_id stays invalid.
+    if (comptime std.mem.eql(u8, iface.name, "wl_fixes") and
+        std.mem.eql(u8, sig.name, "destroy_registry") and
+        sig.args.len == 1 and sig.args[0].kind == .object and
+        sig.args[0].interface != null and
+        std.mem.eql(u8, sig.args[0].interface.?.name, "wl_registry"))
+    {
+        s.objects.destroy(checked.wire_args[0].object);
+    }
 }
 
 inline fn queueRequest(s: *Session, object: ObjectId, opcode: u16, sig: Interface.Signature, args: []const Arg, sources: ?[]const send_fd.SendFd) RequestError!void {
@@ -797,7 +810,13 @@ fn decodeFrame(s: *Session) EventError!?Frame {
                 const id: ObjectId = @fromBackingInt(args[0].uint);
                 if (id == .null or id == .display or id.isServer()) return error.InvalidMessage;
                 const dead = s.objects.get(id) orelse return error.InvalidMessage;
-                if (dead.info.state != .zombie) return error.InvalidMessage;
+                // A compositor can cancel a pending wl_callback when its
+                // owning surface is destroyed, without sending done.
+                // No other live object may be retired by delete_id alone.
+                const cancelled_callback = dead.info.state == .live and
+                    interfaceMatches(dead.interface, &core.callback);
+                if (dead.info.state != .zombie and !cancelled_callback)
+                    return error.InvalidMessage;
                 for (s.late_children.items, 0..) |policy, index| {
                     if (policy.parent.id != id or policy.parent.stamp != s.stampFor(dead)) continue;
                     _ = s.late_children.swapRemove(index);
