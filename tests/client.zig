@@ -85,6 +85,19 @@ const Keymap = struct {
     }
 };
 
+test "pending batch counts observe request admission and retirement" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    _ = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
+    const queued = p.conn.pendingCounts();
+    try testing.expectEqual(@as(usize, 12), queued.bytes);
+    try testing.expectEqual(@as(usize, 0), queued.fds);
+    try p.conn.flush();
+    const drained = p.conn.pendingCounts();
+    try testing.expectEqual(@as(usize, 0), drained.bytes);
+    try testing.expectEqual(@as(usize, 0), drained.fds);
+}
+
 test "a file descriptor from the compositor reaches the listener" {
     var p: Pair = try .init();
     defer p.deinit();

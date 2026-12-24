@@ -174,6 +174,13 @@ pub const Connection = opaque {
     pub inline fn retireCallback(c: *Connection, object: anytype) error{InvalidObject}!void {
         return c.inner().session.retireCallback(protocol.handle(object));
     }
+    /// Size of the next outgoing batch, without lending its bytes or FDs.
+    /// Observe queue admission/retirement without granting session authority.
+    pub fn pendingCounts(c: *Connection) struct { bytes: usize, fds: usize } {
+        const batch = c.inner().session.pending();
+        return .{ .bytes = batch.bytes.len, .fds = batch.fds.len };
+    }
+
     pub inline fn flushSome(c: *Connection) IoError!Progress {
         return c.inner().flushSome();
     }
