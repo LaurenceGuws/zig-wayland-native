@@ -126,7 +126,7 @@ pub const Header = struct {
         };
     }
 
-    pub fn encode(h: Header, bytes: *[header_size]u8) void {
+    pub inline fn encode(h: Header, bytes: *[header_size]u8) void {
         std.mem.writeInt(u32, bytes[0..4], @backingInt(h.object), native_endian);
         std.mem.writeInt(u32, bytes[4..8], @as(u32, h.size) << 16 | h.opcode, native_endian);
     }
@@ -156,7 +156,7 @@ fn padded(len: usize) usize {
 
 /// The size of the whole message, header included, that `encode` will write
 /// for `args`, after checking them against `specs`.
-pub fn encodedSize(specs: []const Interface.Arg, args: []const Arg) EncodeError!u16 {
+pub inline fn encodedSize(specs: []const Interface.Arg, args: []const Arg) EncodeError!u16 {
     if (specs.len != args.len) return error.InvalidArgument;
     var size: usize = header_size;
     for (specs, args) |spec, arg| {
@@ -173,6 +173,9 @@ pub fn encodedSize(specs: []const Interface.Arg, args: []const Arg) EncodeError!
                     break :blk 4;
                 };
                 if (str.len >= max_message_size) return error.MessageTooLarge;
+                // A sentinel slice can contain an earlier NUL. C string
+                // marshalling would silently truncate such a request.
+                if (std.mem.indexOfScalar(u8, str, 0) != null) return error.InvalidArgument;
                 break :blk 4 + padded(str.len + 1);
             },
             .array => |a| blk: {
@@ -188,7 +191,7 @@ pub fn encodedSize(specs: []const Interface.Arg, args: []const Arg) EncodeError!
 
 /// Writes a message into `out`, which must be exactly `encodedSize` bytes.
 /// File descriptors are not written; the caller sends them beside the bytes.
-pub fn encode(out: []u8, object: ObjectId, opcode: u16, args: []const Arg) void {
+pub inline fn encode(out: []u8, object: ObjectId, opcode: u16, args: []const Arg) void {
     std.debug.assert(out.len >= header_size and out.len <= max_message_size);
     Header.encode(.{ .object = object, .opcode = opcode, .size = @intCast(out.len) }, out[0..header_size]);
     var pos: usize = header_size;

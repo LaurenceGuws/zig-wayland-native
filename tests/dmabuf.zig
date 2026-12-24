@@ -77,13 +77,13 @@ const Setup = struct {
 
     fn init(s: *Setup, version: u32) !void {
         s.p = try .init();
-        const session = &s.p.conn.session;
-        const registry = try (wl.Display{ .id = .display }).getRegistry(session);
+        const session = s.p.conn.requests();
+        const registry = try (wl.Display{ .id = .display, .stamp = (session).display().stamp }).getRegistry(session);
         s.object = try registry.bind(session, 1, zwp.LinuxDmabufV1, version);
         const compositor = try registry.bind(session, 2, wl.Compositor, 6);
         s.surface = try compositor.createSurface(session);
         s.manager = try registry.bind(session, 3, wp.LinuxDrmSyncobjManagerV1, 1);
-        s.dmabuf = try .create(testing.allocator, &s.p.conn, s.object);
+        s.dmabuf = try .create(testing.allocator, s.p.conn, s.object);
         try s.p.conn.flush();
         try s.p.drain();
     }
@@ -238,9 +238,9 @@ const FakeGpu = struct {
 /// The id the next client object will get, which is what a params object
 /// about to be created will be.
 fn nextId(s: *Setup) !protocol.ObjectId {
-    const probe = try s.p.conn.session.newId(&wl.Callback.interface, 1);
-    s.p.conn.session.forget(probe);
-    return probe;
+    const probe = try s.p.conn.requests().reserve(&wl.Callback.interface, 1);
+    s.p.conn.requests().abortReservation(probe);
+    return probe.id;
 }
 
 test "a dma-buf becomes a wl_buffer through the params object" {
@@ -252,7 +252,7 @@ test "a dma-buf becomes a wl_buffer through the params object" {
 
     var gpu: FakeGpu = .init();
     defer gpu.deinit();
-    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, &s.p.conn, s.dmabuf, gpu.allocator(), .{});
+    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, s.p.conn, s.dmabuf, gpu.allocator(), .{});
     defer pool.destroy();
 
     // The compositor's answer is written before it is asked for; it waits
@@ -294,7 +294,7 @@ test "a dma-buf becomes a wl_buffer through the params object" {
     try testing.expectEqual(@as(u16, 0), sent[4].opcode);
 
     // Released like any other buffer, and retired through the allocator.
-    const presenter: *present.Presenter = try .create(testing.allocator, &s.p.conn, s.surface);
+    const presenter: *present.Presenter = try .create(testing.allocator, s.p.conn, s.surface);
     defer presenter.destroy();
     try presenter.present(buffer, .{});
     try s.p.send(new_buffer, &wl.Buffer.interface, 0, &.{}, &.{});
@@ -316,7 +316,7 @@ test "a refused dma-buf is an error to fall back from, and its memory is freed" 
 
     var gpu: FakeGpu = .init();
     defer gpu.deinit();
-    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, &s.p.conn, s.dmabuf, gpu.allocator(), .{});
+    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, s.p.conn, s.dmabuf, gpu.allocator(), .{});
     defer pool.destroy();
 
     try s.p.send(try nextId(&s), &zwp.LinuxBufferParamsV1.interface, 1, &.{}, &.{});
@@ -340,16 +340,16 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
 
     var gpu: FakeGpu = .init();
     defer gpu.deinit();
-    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, &s.p.conn, s.dmabuf, gpu.allocator(), .{});
+    const pool: *present.BufferPool = try .createDmabuf(testing.allocator, s.p.conn, s.dmabuf, gpu.allocator(), .{});
     defer pool.destroy();
-    const presenter: *present.Presenter = try .create(testing.allocator, &s.p.conn, s.surface);
+    const presenter: *present.Presenter = try .create(testing.allocator, s.p.conn, s.surface);
     defer presenter.destroy();
 
     const new_buffer: protocol.ObjectId = @fromBackingInt(protocol.ObjectId.server_start);
     try s.p.send(try nextId(&s), &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = new_buffer }}, &.{});
     const buffer = (try pool.acquire(16, 16, .xrgb8888)).?;
 
-    const syncobj: present.Syncobj = .init(&s.p.conn, s.manager);
+    const syncobj: present.Syncobj = .init(s.p.conn, s.manager);
     const timeline_fd: Fd = @intCast(linux.memfd_create("timeline", linux.MFD.CLOEXEC));
     defer _ = linux.close(timeline_fd);
     const timeline = try syncobj.importTimeline(timeline_fd);
@@ -401,9 +401,9 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
     try testing.expectEqual(present.Buffer.State.free, buffer.state);
 
     // And a buffer in shared memory is refused under explicit sync.
-    const shm: *present.Shm = try .create(testing.allocator, &s.p.conn, try (try (wl.Display{ .id = .display }).getRegistry(&s.p.conn.session)).bind(&s.p.conn.session, 9, wl.Shm, 1));
+    const shm: *present.Shm = try .create(testing.allocator, s.p.conn, try (try (wl.Display{ .id = .display, .stamp = s.p.conn.requests().display().stamp }).getRegistry(s.p.conn.requests())).bind(s.p.conn.requests(), 9, wl.Shm, 1));
     defer shm.destroy();
-    const shm_pool: *present.BufferPool = try .create(testing.allocator, &s.p.conn, shm, .{});
+    const shm_pool: *present.BufferPool = try .create(testing.allocator, s.p.conn, shm, .{});
     defer shm_pool.destroy();
     const shm_buffer = (try shm_pool.acquire(16, 16, .xrgb8888)).?;
     try testing.expectError(error.SyncRequiresDmabuf, presenter.present(shm_buffer, .{ .sync = points }));

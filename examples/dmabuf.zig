@@ -60,12 +60,15 @@ pub fn main(init: std.process.Init) !void {
     var udmabuf: Udmabuf = try .open();
     defer udmabuf.close();
 
-    var conn: Connection = try .connect(gpa, init.io, init.environ_map);
-    defer conn.deinit();
-    const s = &conn.session;
+    var domain = @import("client").Domain.init(1);
+    defer domain.deinit() catch unreachable;
+    var owner: @import("client").Owner = .{};
+    const conn = try owner.connect(&domain, gpa, init.environ_map, .{});
+    defer owner.close() catch unreachable;
+    const s = conn.requests();
 
     var state: State = .{};
-    const registry = try (wl.Display{ .id = .display }).getRegistry(s);
+    const registry = try (wl.Display{ .id = .display, .stamp = (s).display().stamp }).getRegistry(s);
     try conn.setListener(registry, &state, onRegistryEvent);
     try conn.roundtrip();
 
@@ -73,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     const wm_base = state.wm_base orelse return error.NoXdgWmBase;
     try conn.setListener(wm_base, {}, onWmBaseEvent);
 
-    const dmabuf: *present.Dmabuf = try .create(gpa, &conn, state.linux_dmabuf orelse return error.NoLinuxDmabuf);
+    const dmabuf: *present.Dmabuf = try .create(gpa, conn, state.linux_dmabuf orelse return error.NoLinuxDmabuf);
     defer dmabuf.destroy();
     // The default feedback, or the modifier events, in reply to the bind.
     try conn.roundtrip();
@@ -87,14 +90,14 @@ pub fn main(init: std.process.Init) !void {
     if (explicit_sync) {
         const manager = state.syncobj_manager orelse return error.NoSyncobjManager;
         drm = try .open(dmabuf.mainDevice());
-        udmabuf.explicit = .{ .drm = &drm.?, .syncobj = .init(&conn, manager) };
+        udmabuf.explicit = .{ .drm = &drm.?, .syncobj = .init(conn, manager) };
     }
 
-    const pool: *present.BufferPool = try .createDmabuf(gpa, &conn, dmabuf, udmabuf.allocator(), .{});
+    const pool: *present.BufferPool = try .createDmabuf(gpa, conn, dmabuf, udmabuf.allocator(), .{});
     defer pool.destroy();
 
     const surface = try compositor.createSurface(s);
-    const presenter: *present.Presenter = try .create(gpa, &conn, surface);
+    const presenter: *present.Presenter = try .create(gpa, conn, surface);
     defer presenter.destroy();
     if (udmabuf.explicit) |e| try presenter.enableExplicitSync(e.syncobj);
 
@@ -159,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
         // signal while the socket stays quiet.
         try conn.flush();
         _ = try conn.dispatchPending();
-        var poll_fds: [1]linux.pollfd = .{.{ .fd = conn.fd, .events = linux.POLL.IN, .revents = 0 }};
+        var poll_fds: [1]linux.pollfd = .{try conn.pollInterest()};
         const ready = linux.poll(&poll_fds, 1, if (drm != null) 5 else -1);
         if (linux.errno(ready) == .SUCCESS and ready > 0) {
             try conn.read();
@@ -424,7 +427,7 @@ fn onRegistryEvent(state: *State, conn: *Connection, registry: wl.Registry, even
         .global => |g| g,
         .global_remove => return,
     };
-    const s = &conn.session;
+    const s = conn.requests();
     if (std.mem.eql(u8, global.interface, "wl_compositor")) {
         state.compositor = try registry.bind(s, global.name, wl.Compositor, @min(global.version, 4));
     } else if (std.mem.eql(u8, global.interface, "xdg_wm_base")) {
@@ -438,7 +441,7 @@ fn onRegistryEvent(state: *State, conn: *Connection, registry: wl.Registry, even
 
 fn onWmBaseEvent(_: void, conn: *Connection, wm_base: xdg.WmBase, event: xdg.WmBase.Event) !void {
     switch (event) {
-        .ping => |ping| try wm_base.pong(&conn.session, ping.serial),
+        .ping => |ping| try wm_base.pong(conn.requests(), ping.serial),
     }
 }
 
@@ -456,7 +459,7 @@ fn onToplevelEvent(state: *State, _: *Connection, _: xdg.Toplevel, event: xdg.To
 fn onXdgSurfaceEvent(state: *State, conn: *Connection, xdg_surface: xdg.Surface, event: xdg.Surface.Event) !void {
     switch (event) {
         .configure => |c| {
-            try xdg_surface.ackConfigure(&conn.session, c.serial);
+            try xdg_surface.ackConfigure(conn.requests(), c.serial);
             state.configured = true;
         },
     }

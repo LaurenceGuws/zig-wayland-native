@@ -26,14 +26,14 @@ const Setup = struct {
 
     fn init(s: *Setup, compositor_version: u32) !void {
         s.p = try .init();
-        const session = &s.p.conn.session;
-        const registry = try (wl.Display{ .id = .display }).getRegistry(session);
+        const session = s.p.conn.requests();
+        const registry = try (wl.Display{ .id = .display, .stamp = (session).display().stamp }).getRegistry(session);
         s.wl_shm = try registry.bind(session, 1, wl.Shm, 1);
         const compositor = try registry.bind(session, 2, wl.Compositor, compositor_version);
         s.surface = try compositor.createSurface(session);
-        s.shm = try .create(testing.allocator, &s.p.conn, s.wl_shm);
-        s.pool = try .create(testing.allocator, &s.p.conn, s.shm, .{});
-        s.presenter = try .create(testing.allocator, &s.p.conn, s.surface);
+        s.shm = try .create(testing.allocator, s.p.conn, s.wl_shm);
+        s.pool = try .create(testing.allocator, s.p.conn, s.shm, .{});
+        s.presenter = try .create(testing.allocator, s.p.conn, s.surface);
         try s.p.conn.flush();
         try s.p.drain();
     }

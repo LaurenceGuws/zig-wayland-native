@@ -18,6 +18,8 @@ pub const core = @import("core.zig");
 pub const Interface = @import("Interface.zig");
 pub const ObjectMap = @import("ObjectMap.zig");
 pub const Session = @import("Session.zig");
+pub const Requests = Session.Requests;
+pub const request = @import("request.zig");
 
 pub const Arg = wire.Arg;
 pub const Fd = wire.Fd;
@@ -25,13 +27,18 @@ pub const Fixed = wire.Fixed;
 pub const ObjectId = wire.ObjectId;
 pub const Message = Session.Message;
 
-/// The id of a generated object, or of an optional one, for a request
-/// argument: `.null` for a missing object.
-pub fn objectId(object: anytype) ObjectId {
+/// Process-local exact occurrence. Only id crosses the Wayland wire.
+/// A stamp is not a security credential; it prevents accidental reuse.
+pub const Handle = @import("Handle.zig");
+pub const SendFd = @import("send_fd.zig").SendFd;
+pub const FdError = @import("send_fd.zig").Error;
+pub const FdOps = @import("send_fd.zig").Ops;
+
+pub fn handle(object: anytype) Handle {
     return switch (@typeInfo(@TypeOf(object))) {
-        .optional => if (object) |o| o.id else .null,
-        .null => .null,
-        else => object.id,
+        .optional => if (object) |value| .{ .id = value.id, .stamp = value.stamp } else .{ .id = .null, .stamp = 0 },
+        .null => .{ .id = .null, .stamp = 0 },
+        else => .{ .id = object.id, .stamp = object.stamp },
     };
 }
 

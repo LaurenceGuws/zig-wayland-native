@@ -7,6 +7,7 @@
         .zxml = .{
             .url = "git+https://git.jcollie.dev/jeff/zxml.git#5ed321016b104cbfc8f6ea24edf96bf5be4a40a4",
             .hash = "zxml-0.2.0-JUQ_3VWSBACHDuQEBRk261c8VU2k49kO5Cf4pIeJhzEo",
+            .lazy = true,
         },
         .wayland_xml = .{
             .url = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz",
@@ -29,5 +30,7 @@
         "LICENSES",
         "REUSE.toml",
         "README.md",
+        "UPSTREAM.md",
+        ".zigversion",
     },
 }

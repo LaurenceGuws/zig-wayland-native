@@ -282,9 +282,10 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
 
     const rc = linux.memfd_create("wayland-shm", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-    const fd: linux.fd_t = @intCast(rc);
-    // The descriptor only has to live until the request carrying it is sent.
-    defer _ = linux.close(fd);
+    var fd: linux.fd_t = @intCast(rc);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
     if (linux.errno(linux.ftruncate(fd, size)) != .SUCCESS) return error.SystemResources;
     // The compositor maps this too; sealing it against shrinking means no
     // client can make it read past the end. Best effort.
@@ -298,8 +299,8 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
     const b = try pool.gpa.create(Buffer);
     errdefer pool.gpa.destroy(b);
 
-    const s = &pool.conn.session;
-    const shm_pool = try shm.shm.createPool(s, fd, @intCast(size));
+    const s = pool.conn.requests();
+    const shm_pool = try shm.shm.createPool(s, .{ .move = &fd }, @intCast(size));
     const wl_buffer = try shm_pool.createBuffer(s, 0, @intCast(width), @intCast(height), @intCast(aligned), @fromBackingInt(format.toShm()));
     try shm_pool.destroy(s);
     try pool.conn.flush();
@@ -334,7 +335,7 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     const b = try pool.gpa.create(Buffer);
     errdefer pool.gpa.destroy(b);
 
-    const s = &pool.conn.session;
+    const s = pool.conn.requests();
     const params = try d.dmabuf.object.createParams(s);
     var result: ParamsResult = .pending;
     try pool.conn.setListener(params, &result, onParamsEvent);
@@ -347,7 +348,7 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     const hi: u32 = @truncate(allocation.modifier >> 32);
     const lo: u32 = @truncate(allocation.modifier);
     for (allocation.planeSlice(), 0..) |plane, i| {
-        try params.add(s, plane.fd, @intCast(i), plane.offset, plane.stride, hi, lo);
+        try params.add(s, .{ .duplicate = plane.fd }, @intCast(i), plane.offset, plane.stride, hi, lo);
     }
     try params.create(s, @intCast(width), @intCast(height), @backingInt(format), .{});
     try pool.conn.flush();
@@ -413,7 +414,7 @@ fn remove(pool: *BufferPool, b: *Buffer) void {
 fn free(pool: *BufferPool, b: *Buffer) void {
     // A destructor request cannot fail for want of memory in a way worth
     // reporting here: the session is gone if it does.
-    b.wl_buffer.destroy(&pool.conn.session) catch {};
+    b.wl_buffer.destroy(pool.conn.requests()) catch {};
     switch (b.storage) {
         .shm => |shm| _ = linux.munmap(shm.memory.ptr, shm.memory.len),
         .dmabuf => |dmabuf| if (bindings.has_dmabuf) {

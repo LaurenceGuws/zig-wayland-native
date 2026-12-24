@@ -37,12 +37,15 @@ pub fn main(init: std.process.Init) !void {
             frame_limit = try std.fmt.parseInt(usize, args[i + 1], 10);
     }
 
-    var conn: Connection = try .connect(gpa, init.io, init.environ_map);
-    defer conn.deinit();
-    const s = &conn.session;
+    var domain = @import("client").Domain.init(1);
+    defer domain.deinit() catch unreachable;
+    var owner: @import("client").Owner = .{};
+    const conn = try owner.connect(&domain, gpa, init.environ_map, .{});
+    defer owner.close() catch unreachable;
+    const s = conn.requests();
 
     var state: State = .{};
-    const registry = try (wl.Display{ .id = .display }).getRegistry(s);
+    const registry = try (wl.Display{ .id = .display, .stamp = (s).display().stamp }).getRegistry(s);
     try conn.setListener(registry, &state, onRegistryEvent);
     try conn.roundtrip();
 
@@ -50,13 +53,13 @@ pub fn main(init: std.process.Init) !void {
     const wm_base = state.wm_base orelse return error.NoXdgWmBase;
     try conn.setListener(wm_base, {}, onWmBaseEvent);
 
-    const shm: *present.Shm = try .create(gpa, &conn, state.wl_shm orelse return error.NoShm);
+    const shm: *present.Shm = try .create(gpa, conn, state.wl_shm orelse return error.NoShm);
     defer shm.destroy();
-    const pool: *present.BufferPool = try .create(gpa, &conn, shm, .{});
+    const pool: *present.BufferPool = try .create(gpa, conn, shm, .{});
     defer pool.destroy();
 
     const surface = try compositor.createSurface(s);
-    const presenter: *present.Presenter = try .create(gpa, &conn, surface);
+    const presenter: *present.Presenter = try .create(gpa, conn, surface);
     defer presenter.destroy();
 
     const xdg_surface = try wm_base.getXdgSurface(s, surface);
@@ -106,7 +109,7 @@ fn onRegistryEvent(state: *State, conn: *Connection, registry: wl.Registry, even
         .global => |g| g,
         .global_remove => return,
     };
-    const s = &conn.session;
+    const s = conn.requests();
     if (std.mem.eql(u8, global.interface, "wl_compositor")) {
         state.compositor = try registry.bind(s, global.name, wl.Compositor, @min(global.version, 4));
     } else if (std.mem.eql(u8, global.interface, "wl_shm")) {
@@ -118,7 +121,7 @@ fn onRegistryEvent(state: *State, conn: *Connection, registry: wl.Registry, even
 
 fn onWmBaseEvent(_: void, conn: *Connection, wm_base: xdg.WmBase, event: xdg.WmBase.Event) !void {
     switch (event) {
-        .ping => |ping| try wm_base.pong(&conn.session, ping.serial),
+        .ping => |ping| try wm_base.pong(conn.requests(), ping.serial),
     }
 }
 
@@ -138,7 +141,7 @@ fn onToplevelEvent(state: *State, _: *Connection, _: xdg.Toplevel, event: xdg.To
 fn onXdgSurfaceEvent(state: *State, conn: *Connection, xdg_surface: xdg.Surface, event: xdg.Surface.Event) !void {
     switch (event) {
         .configure => |c| {
-            try xdg_surface.ackConfigure(&conn.session, c.serial);
+            try xdg_surface.ackConfigure(conn.requests(), c.serial);
             state.configured = true;
         },
     }

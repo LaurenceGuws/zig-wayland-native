@@ -1,0 +1,161 @@
+//! Linux Unix-stream descriptor admission. No sleep, retries, or allocation.
+const std = @import("std");
+const linux = std.os.linux;
+const Fd = linux.fd_t;
+
+pub const Error = error{
+    InvalidSocket,
+    NotConnected,
+    InvalidPath,
+    NameTooLong,
+    FileNotFound,
+    ConnectionRefused,
+    AccessDenied,
+    ConnectWouldBlock,
+    ConnectInterrupted,
+    SystemResources,
+    Unexpected,
+};
+
+fn option(fd: Fd, name: u32) Error!c_int {
+    var value: c_int = undefined;
+    var len: linux.socklen_t = @sizeOf(c_int);
+    const rc = linux.getsockopt(fd, linux.SOL.SOCKET, name, std.mem.asBytes(&value).ptr, &len);
+    switch (linux.errno(rc)) {
+        .SUCCESS => if (len != @sizeOf(c_int)) return error.InvalidSocket,
+        .BADF, .NOTSOCK => return error.InvalidSocket,
+        else => return error.Unexpected,
+    }
+    return value;
+}
+
+/// Check an exclusively transferred descriptor before accepting ownership
+/// into a connection. The caller retains cleanup responsibility until return.
+pub fn validate(fd: Fd) Error!void {
+    if (fd < 0) return error.InvalidSocket;
+    if (try option(fd, linux.SO.DOMAIN) != linux.AF.UNIX or
+        try option(fd, linux.SO.TYPE) != linux.SOCK.STREAM)
+        return error.InvalidSocket;
+
+    var peer: linux.sockaddr.storage = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    switch (linux.errno(linux.getpeername(fd, @ptrCast(&peer), &len))) {
+        .SUCCESS => {},
+        .NOTCONN => return error.NotConnected,
+        .BADF, .NOTSOCK => return error.InvalidSocket,
+        else => return error.Unexpected,
+    }
+    if (len < @sizeOf(linux.sa_family_t) or len > @sizeOf(linux.sockaddr.storage) or peer.family != linux.AF.UNIX)
+        return error.InvalidSocket;
+    const flags = linux.fcntl(fd, linux.F.GETFD, 0);
+    if (linux.errno(flags) != .SUCCESS) return error.InvalidSocket;
+    if (flags & linux.FD_CLOEXEC == 0) {
+        if (linux.errno(linux.fcntl(fd, linux.F.SETFD, flags | linux.FD_CLOEXEC)) != .SUCCESS)
+            return error.InvalidSocket;
+    }
+}
+
+/// Linux socket occurrence, shared by dup aliases of one socket.
+pub fn cookie(fd: Fd) Error!u64 {
+    var value: u64 = undefined;
+    var len: linux.socklen_t = @sizeOf(u64);
+    const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.COOKIE, std.mem.asBytes(&value).ptr, &len);
+    switch (linux.errno(rc)) {
+        .SUCCESS => if (len != @sizeOf(u64) or value == 0) return error.InvalidSocket,
+        .BADF, .NOTSOCK => return error.InvalidSocket,
+        else => return error.Unexpected,
+    }
+    return value;
+}
+
+/// Attempt exactly one nonblocking Linux pathname connect. EAGAIN on a
+/// saturated AF_UNIX listen queue is not completion readiness; abandon
+/// this socket and let the caller choose whether and when to retry.
+pub fn openPath(path: []const u8) Error!Fd {
+    var address: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    if (path.len >= address.path.len) return error.NameTooLong;
+    @memcpy(address.path[0..path.len], path);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .MFILE, .NFILE, .NOMEM, .NOBUFS => return error.SystemResources,
+        else => return error.Unexpected,
+    }
+    const fd: Fd = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
+    switch (linux.errno(linux.connect(fd, &address, len))) {
+        .SUCCESS => return fd,
+        .AGAIN, .INPROGRESS, .ALREADY => return error.ConnectWouldBlock,
+        .INTR => return error.ConnectInterrupted,
+        .NOENT => return error.FileNotFound,
+        .CONNREFUSED => return error.ConnectionRefused,
+        .ACCES, .PERM => return error.AccessDenied,
+        .MFILE, .NFILE, .NOMEM, .NOBUFS => return error.SystemResources,
+        .NAMETOOLONG => return error.NameTooLong,
+        else => return error.Unexpected,
+    }
+}
+
+// Kernel operations used by a live protocol descriptor queue.
+const protocol = @import("protocol");
+pub const fd_ops: protocol.FdOps = .{
+    .duplicate = duplicateFd,
+    .validate = validateFd,
+    .close = closeFd,
+};
+
+fn duplicateFd(fd: Fd) protocol.FdError!Fd {
+    const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .INTR => error.DescriptorInterrupted,
+        .MFILE, .NFILE, .NOMEM => error.DescriptorResources,
+        else => error.InvalidDescriptor,
+    };
+}
+
+fn validateFd(fd: Fd, require_cloexec: bool) protocol.FdError!void {
+    const flags = linux.fcntl(fd, linux.F.GETFD, 0);
+    if (linux.errno(flags) != .SUCCESS) return error.InvalidDescriptor;
+    if (require_cloexec and flags & linux.FD_CLOEXEC == 0) return error.DescriptorNotCloexec;
+}
+
+fn closeFd(fd: Fd) void {
+    // Linux consumes the descriptor on close, including EINTR. No retry.
+    _ = linux.close(fd);
+}
+
+pub const Endpoint = union(enum) {
+    inherited: Fd,
+    path: struct { bytes: [108]u8 = undefined, len: usize = 0 },
+};
+
+/// Consume inherited authority from the caller's map exactly once, or
+/// resolve a bounded pathname. No open, retry or fallback here.
+pub fn resolve(environ: *std.process.Environ.Map) (Error || error{ NoRuntimeDir, InvalidWaylandSocket })!Endpoint {
+    if (environ.get("WAYLAND_SOCKET")) |text| {
+        const fd: ?Fd = blk: {
+            if (text.len == 0) break :blk null;
+            for (text) |ch| if (ch < '0' or ch > '9') break :blk null;
+            break :blk std.fmt.parseInt(Fd, text, 10) catch null;
+        };
+        _ = environ.swapRemove("WAYLAND_SOCKET");
+        return .{ .inherited = fd orelse return error.InvalidWaylandSocket };
+    }
+    const display_name = environ.get("WAYLAND_DISPLAY") orelse "wayland-0";
+    if (display_name.len == 0) return error.InvalidPath;
+    var result: Endpoint = .{ .path = .{} };
+    if (std.fs.path.isAbsolute(display_name)) {
+        if (display_name.len >= result.path.bytes.len) return error.NameTooLong;
+        @memcpy(result.path.bytes[0..display_name.len], display_name);
+        result.path.len = display_name.len;
+    } else {
+        const runtime_dir = environ.get("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
+        if (runtime_dir.len == 0) return error.NoRuntimeDir;
+        const bytes = std.fmt.bufPrint(&result.path.bytes, "{s}/{s}", .{ runtime_dir, display_name }) catch return error.NameTooLong;
+        result.path.len = bytes.len;
+    }
+    return result;
+}

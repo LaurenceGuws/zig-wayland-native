@@ -12,7 +12,7 @@
 //! so the id stays a *zombie* -- known, so those events can be recognized and
 //! skipped, but dead -- until the server says with `wl_display.delete_id` that
 //! it has finished with it too. Only then is it free to reuse. Server-allocated
-//! ids have no such handshake and go as soon as they are destroyed.
+//! ids have no delete_id handshake; retain their tombstone until server reuse.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,14 +20,15 @@ const Interface = @import("Interface.zig");
 const ObjectId = @import("wire.zig").ObjectId;
 
 const ObjectMap = @This();
+const bounded = @import("bounded.zig");
 
 /// The largest id the client may allocate.
 pub const client_max: u32 = ObjectId.server_start - 1;
 
 pub const Entry = struct {
     interface: *const Interface,
-    version: u32,
-    state: State = .live,
+    info: Info,
+    serial: u32 = 0,
     /// Two words that belong to whoever is using the session, carried with
     /// the object and dropped with it. The `client` module keeps an object's
     /// listener here, which means a listener can never outlive its object and
@@ -35,103 +36,107 @@ pub const Entry = struct {
     user_data: ?*anyopaque = null,
     user_fn: ?*const anyopaque = null,
 
-    pub const State = enum { live, zombie };
+    pub const State = enum(u2) { reserved, live, zombie, vacant };
+    pub const Info = packed struct(u32) {
+        version: u30,
+        state: State = .live,
+    };
+
+    fn vacant(next: u32) Entry {
+        return .{ .interface = &vacant_interface, .info = .{ .version = 0, .state = .vacant }, .serial = next };
+    }
 };
 
-/// Indexed by id; slot 0 is the null object and is never used.
-client: std.ArrayList(?Entry) = .empty,
-/// Indexed by id minus `ObjectId.server_start`.
-server: std.ArrayList(?Entry) = .empty,
-/// Client ids given back by `delete_id`, reused last in, first out as
-/// libwayland does.
-free: std.ArrayList(u32) = .empty,
+// Vacant entries retain no interface or listener identity. The local
+// serial carries the next free client id only while the slot is vacant.
+const vacant_interface: Interface = .{ .name = "", .version = 0, .requests = &.{}, .events = &.{} };
+
+client: std.ArrayList(Entry) = .empty,
+server: std.ArrayList(Entry) = .empty,
+free_head: u32 = 0,
+client_limit: usize = 4096,
+server_limit: usize = 1024,
 
 pub fn deinit(map: *ObjectMap, gpa: Allocator) void {
     map.client.deinit(gpa);
     map.server.deinit(gpa);
-    map.free.deinit(gpa);
     map.* = undefined;
 }
 
-pub const AllocError = Allocator.Error || error{OutOfIds};
+pub const AllocError = bounded.Error || error{OutOfIds};
 
-/// A new client id for `entry`.
 pub fn allocate(map: *ObjectMap, gpa: Allocator, entry: Entry) AllocError!ObjectId {
-    if (map.free.pop()) |id| {
-        map.client.items[id] = entry;
+    std.debug.assert(entry.info.state != .vacant);
+    if (map.free_head != 0) {
+        const id = map.free_head;
+        const e = &map.client.items[id];
+        std.debug.assert(e.info.state == .vacant);
+        map.free_head = e.serial;
+        e.* = entry;
         return @fromBackingInt(id);
     }
-    if (map.client.items.len == 0) try map.client.append(gpa, null);
+    if (map.client.items.len == 0) {
+        try bounded.reserve(&map.client, gpa, 2, map.client_limit);
+        map.client.appendAssumeCapacity(Entry.vacant(0));
+    }
     const id = map.client.items.len;
     if (id > client_max) return error.OutOfIds;
-    try map.client.append(gpa, entry);
+    try bounded.reserve(&map.client, gpa, 1, map.client_limit);
+    map.client.appendAssumeCapacity(entry);
     return @fromBackingInt(@as(u32, @intCast(id)));
 }
 
-/// Puts `entry` at a specific client id. Only `wl_display` needs this, since
-/// it is the one object both ends agree on without anything being sent.
-pub fn insertClient(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) Allocator.Error!void {
-    const index = @backingInt(id);
-    std.debug.assert(index != 0 and !id.isServer());
-    if (index >= map.client.items.len) try map.client.appendNTimes(gpa, null, index + 1 - map.client.items.len);
-    map.client.items[index] = entry;
+pub fn insertClient(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) bounded.Error!void {
+    // wl_display is the only client id installed without a request.
+    std.debug.assert(id == .display and map.client.items.len == 0);
+    try bounded.reserve(&map.client, gpa, 2, map.client_limit);
+    map.client.appendSliceAssumeCapacity(&.{ Entry.vacant(0), entry });
 }
 
-pub const InsertServerError = Allocator.Error || error{InvalidNewId};
+pub const InsertServerError = bounded.Error || error{InvalidNewId};
 
-/// Records an object the server has just created.
-///
-/// The server allocates densely, so a new id is either one it is reusing or
-/// the next one past the end. Anything else is refused: an id near the top
-/// of the range would otherwise have this side allocate sixteen million
-/// empty slots on the server's say-so.
 pub fn insertServer(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) InsertServerError!void {
     if (!id.isServer()) return error.InvalidNewId;
+    std.debug.assert(entry.info.state != .vacant);
     const index = @backingInt(id) - ObjectId.server_start;
     if (index < map.server.items.len) {
-        if (map.server.items[index] != null) return error.InvalidNewId;
+        if (map.server.items[index].info.state != .vacant and map.server.items[index].info.state != .zombie) return error.InvalidNewId;
         map.server.items[index] = entry;
     } else if (index == map.server.items.len) {
-        try map.server.append(gpa, entry);
+        try bounded.reserve(&map.server, gpa, 1, map.server_limit);
+        map.server.appendAssumeCapacity(entry);
     } else return error.InvalidNewId;
 }
 
-/// The object at `id`, live or zombie.
 pub fn get(map: *const ObjectMap, id: ObjectId) ?*Entry {
-    const s = map.slot(id) orelse return null;
-    return if (s.*) |*entry| entry else null;
+    const e = map.slot(id) orelse return null;
+    return if (e.info.state == .vacant) null else e;
 }
 
-/// The object at `id` if it is live.
 pub fn getLive(map: *const ObjectMap, id: ObjectId) ?*Entry {
     const entry = map.get(id) orelse return null;
-    return if (entry.state == .live) entry else null;
+    return if (entry.info.state == .live) entry else null;
 }
 
-/// The object has been destroyed. A client id becomes a zombie until the
-/// server's `delete_id`; a server id goes at once.
 pub fn destroy(map: *ObjectMap, id: ObjectId) void {
-    if (id.isServer()) {
-        if (map.slot(id)) |s| s.* = null;
-        return;
-    }
     const entry = map.get(id) orelse return;
-    entry.state = .zombie;
+    // Retain the exact event signature until ordered server reuse. A
+    // late event may still own descriptors even after local destruction.
+    entry.info.state = .zombie;
     entry.user_data = null;
     entry.user_fn = null;
 }
 
-/// The server's `delete_id`: the id is free to reuse. An id that is not in
-/// use is ignored, so a confused server cannot put one on the free list twice.
-pub fn release(map: *ObjectMap, gpa: Allocator, id: ObjectId) Allocator.Error!void {
+/// Release an unannounced client id or a validated server delete_id.
+/// No allocation, even when recovering from a failed constructor.
+pub fn release(map: *ObjectMap, id: ObjectId) void {
     if (id == .null or id == .display or id.isServer()) return;
-    const s = map.slot(id) orelse return;
-    if (s.* == null) return;
-    try map.free.append(gpa, @backingInt(id));
-    s.* = null;
+    const entry = map.get(id) orelse return;
+    entry.* = Entry.vacant(map.free_head);
+    map.free_head = @backingInt(id);
 }
 
-fn slot(map: *const ObjectMap, id: ObjectId) ?*?Entry {
+fn slot(map: *const ObjectMap, id: ObjectId) ?*Entry {
     const raw = @backingInt(id);
     const list, const index = if (id.isServer())
         .{ &map.server, raw - ObjectId.server_start }
@@ -147,23 +152,23 @@ const dummy: Interface = .{ .name = "dummy", .version = 1, .requests = &.{}, .ev
 test "client ids count up from 1 and come back only after delete_id" {
     var map: ObjectMap = .{};
     defer map.deinit(testing.allocator);
-    try map.insertClient(testing.allocator, .display, .{ .interface = &dummy, .version = 1 });
+    try map.insertClient(testing.allocator, .display, .{ .interface = &dummy, .info = .{ .version = 1 } });
 
-    const a = try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 });
-    const b = try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 });
+    const a = try map.allocate(testing.allocator, .{ .interface = &dummy, .info = .{ .version = 1 } });
+    const b = try map.allocate(testing.allocator, .{ .interface = &dummy, .info = .{ .version = 1 } });
     try testing.expectEqual(@as(u32, 2), @backingInt(a));
     try testing.expectEqual(@as(u32, 3), @backingInt(b));
 
     map.destroy(a);
     try testing.expect(map.get(a) != null);
     try testing.expect(map.getLive(a) == null);
-    try testing.expectEqual(@as(u32, 4), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
+    try testing.expectEqual(@as(u32, 4), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .info = .{ .version = 1 } })));
 
-    try map.release(testing.allocator, a);
-    try map.release(testing.allocator, a);
+    map.release(a);
+    map.release(a);
     try testing.expect(map.get(a) == null);
-    try testing.expectEqual(a, try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 }));
-    try testing.expectEqual(@as(u32, 5), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .version = 1 })));
+    try testing.expectEqual(a, try map.allocate(testing.allocator, .{ .interface = &dummy, .info = .{ .version = 1 } }));
+    try testing.expectEqual(@as(u32, 5), @backingInt(try map.allocate(testing.allocator, .{ .interface = &dummy, .info = .{ .version = 1 } })));
 }
 
 test "server ids must be dense" {
@@ -173,16 +178,17 @@ test "server ids must be dense" {
     const second: ObjectId = @fromBackingInt(ObjectId.server_start + 1);
     const far: ObjectId = @fromBackingInt(0xffff_ffff);
 
-    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, second, .{ .interface = &dummy, .version = 1 }));
-    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, far, .{ .interface = &dummy, .version = 1 }));
-    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, @fromBackingInt(5), .{ .interface = &dummy, .version = 1 }));
-    try map.insertServer(testing.allocator, first, .{ .interface = &dummy, .version = 1 });
-    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, first, .{ .interface = &dummy, .version = 1 }));
-    try map.insertServer(testing.allocator, second, .{ .interface = &dummy, .version = 1 });
+    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, second, .{ .interface = &dummy, .info = .{ .version = 1 } }));
+    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, far, .{ .interface = &dummy, .info = .{ .version = 1 } }));
+    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, @fromBackingInt(5), .{ .interface = &dummy, .info = .{ .version = 1 } }));
+    try map.insertServer(testing.allocator, first, .{ .interface = &dummy, .info = .{ .version = 1 } });
+    try testing.expectError(error.InvalidNewId, map.insertServer(testing.allocator, first, .{ .interface = &dummy, .info = .{ .version = 1 } }));
+    try map.insertServer(testing.allocator, second, .{ .interface = &dummy, .info = .{ .version = 1 } });
 
     map.destroy(first);
-    try testing.expect(map.get(first) == null);
-    try map.insertServer(testing.allocator, first, .{ .interface = &dummy, .version = 1 });
+    try testing.expect(map.getLive(first) == null);
+    try testing.expectEqual(Entry.State.zombie, map.get(first).?.info.state);
+    try map.insertServer(testing.allocator, first, .{ .interface = &dummy, .info = .{ .version = 1 } });
 }
 
 test "unknown ids are simply absent" {
@@ -192,5 +198,31 @@ test "unknown ids are simply absent" {
     try testing.expect(map.get(@fromBackingInt(1234)) == null);
     try testing.expect(map.get(@fromBackingInt(0xffff_fff0)) == null);
     map.destroy(@fromBackingInt(1234));
-    try map.release(testing.allocator, @fromBackingInt(1234));
+    map.release(@fromBackingInt(1234));
+}
+
+test "R4 compact map reuses retired ids without allocation" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const gpa = failing.allocator();
+    var map: ObjectMap = .{};
+    defer map.deinit(gpa);
+    try map.insertClient(gpa, .display, .{ .interface = &dummy, .info = .{ .version = 1 } });
+    var ids: [128]ObjectId = undefined;
+    for (&ids) |*id| id.* = try map.allocate(gpa, .{ .interface = &dummy, .info = .{ .version = 1 } });
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    for (ids) |id| {
+        map.destroy(id);
+        map.release(id);
+    }
+    for (0..ids.len) |i| {
+        const id = try map.allocate(gpa, .{ .interface = &dummy, .info = .{ .version = 1 } });
+        try testing.expectEqual(ids[ids.len - 1 - i], id);
+    }
+    try testing.expectEqual(@as(u32, 0), map.free_head);
+}
+
+test "R4 compact occurrence entry occupies 32 bytes on x86_64" {
+    if (@import("builtin").cpu.arch == .x86_64)
+        try testing.expectEqual(@as(usize, 32), @sizeOf(Entry));
 }

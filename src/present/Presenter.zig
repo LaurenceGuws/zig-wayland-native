@@ -98,8 +98,8 @@ pub fn create(gpa: Allocator, conn: *Connection, surface: wl.Surface) Allocator.
 /// Frees the presenter. The surface is the caller's, and so is whatever is
 /// on it.
 pub fn destroy(p: *Presenter) void {
-    // The callback may still be answered, and must not reach freed memory.
-    if (p.frame) |cb| p.conn.clearListener(cb) catch {};
+    // Abandon callback authority even when the peer retires it without done.
+    if (p.frame) |cb| p.conn.retireCallback(cb) catch {};
     p.disableExplicitSync();
     p.gpa.destroy(p);
 }
@@ -112,14 +112,14 @@ pub const enableExplicitSync = if (bindings.has_syncobj) enableExplicitSyncImpl 
 
 fn enableExplicitSyncImpl(p: *Presenter, syncobj: Syncobj) Session.RequestError!void {
     if (p.sync_surface != null) return;
-    p.sync_surface = try syncobj.manager.getSurface(&p.conn.session, p.surface);
+    p.sync_surface = try syncobj.manager.getSurface(p.conn.requests(), p.surface);
 }
 
 /// Turns explicit sync off again, and `wl_buffer.release` means something
 /// once more for buffers presented after this.
 pub fn disableExplicitSync(p: *Presenter) void {
     if (bindings.has_syncobj) {
-        if (p.sync_surface) |sync| sync.destroy(&p.conn.session) catch {};
+        if (p.sync_surface) |sync| sync.destroy(p.conn.requests()) catch {};
     }
     p.sync_surface = null;
 }
@@ -135,8 +135,8 @@ pub fn ready(p: *const Presenter) bool {
 /// the compositor's until it releases it.
 pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!void {
     std.debug.assert(buffer.state == .acquired);
-    const s = &p.conn.session;
-    const version = s.versionOf(p.surface.id) orelse return error.InvalidObject;
+    const s = p.conn.requests();
+    const version = s.versionOf(.{ .id = p.surface.id, .stamp = p.surface.stamp }) orelse return error.InvalidObject;
 
     // Everything the protocol would punish with a protocol error is refused
     // here, before anything is sent.
@@ -144,7 +144,7 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
         if (p.sync_surface != null) {
             const sync = options.sync orelse return error.SyncPointsRequired;
             if (buffer.storage != .dmabuf) return error.SyncRequiresDmabuf;
-            if (sync.acquire.timeline.object.id == sync.release.timeline.object.id and
+            if (sync.acquire.timeline.object.stamp == sync.release.timeline.object.stamp and
                 sync.acquire.value >= sync.release.value) return error.ConflictingSyncPoints;
         } else if (options.sync != null) return error.ExplicitSyncNotEnabled;
     }

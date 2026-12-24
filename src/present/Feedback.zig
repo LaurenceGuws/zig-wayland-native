@@ -101,7 +101,7 @@ pub fn create(gpa: Allocator, conn: *Connection, object: ?FeedbackObject) !*Feed
 /// Destroys the feedback object, if there is one, and frees everything.
 pub fn destroy(f: *Feedback) void {
     if (bindings.has_dmabuf) {
-        if (f.object) |o| o.destroy(&f.conn.session) catch {};
+        if (f.object) |o| o.destroy(f.conn.requests()) catch {};
     }
     freeTranches(f.gpa, &f.tranches);
     freeTranches(f.gpa, &f.pending_tranches);

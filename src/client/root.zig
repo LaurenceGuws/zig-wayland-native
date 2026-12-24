@@ -9,19 +9,24 @@
 //! `protocol.Session` to do it. What is here is only the I/O.
 //!
 //! ```zig
-//! const client = @import("client");
-//! const wl = @import("wayland-protocols").wl;
-//!
-//! var conn: client.Connection = try .connect(gpa, io, environ_map);
-//! defer conn.deinit();
-//!
-//! const display: wl.Display = .{ .id = .display };
-//! const registry = try display.getRegistry(&conn.session);
+//! var domain = client.Domain.init(2);
+//! defer domain.deinit() catch unreachable;
+//! var owner: client.Owner = .{};
+//! const conn = try owner.connect(&domain, gpa, environ_map, .{});
+//! defer owner.close() catch unreachable;
+//! const display: wl.Display = .{ .id = .display, .stamp = conn.requests().display().stamp };
+//! const registry = try display.getRegistry(conn.requests());
 //! try conn.setListener(registry, &state, onRegistryEvent);
-//! try conn.roundtrip();
 //! ```
 
-pub const Connection = @import("Connection.zig");
+const connection = @import("Connection.zig");
+pub const Connection = connection.Connection;
+pub const Domain = connection.Domain;
+pub const Owner = connection.Owner;
+pub const wait = @import("wait.zig");
+pub const socket = @import("socket.zig");
+pub const claims = @import("domain.zig");
+pub const TestOwner = if (@import("builtin").is_test) @import("test_owner.zig") else struct {};
 
 test {
     _ = Connection;

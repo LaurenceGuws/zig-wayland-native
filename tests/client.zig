@@ -40,8 +40,8 @@ test "a round trip delivers the globals" {
     var p: Pair = try .init();
     defer p.deinit();
 
-    const display: wl.Display = .{ .id = .display };
-    const registry = try display.getRegistry(&p.conn.session);
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
     var globals: Globals = .{};
     defer globals.deinit();
     try p.conn.setListener(registry, &globals, Globals.onEvent);
@@ -89,9 +89,9 @@ test "a file descriptor from the compositor reaches the listener" {
     var p: Pair = try .init();
     defer p.deinit();
 
-    const registry = try (wl.Display{ .id = .display }).getRegistry(&p.conn.session);
-    const seat = try registry.bind(&p.conn.session, 1, wl.Seat, 7);
-    const keyboard = try seat.getKeyboard(&p.conn.session);
+    const registry = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).getRegistry(p.conn.requests());
+    const seat = try registry.bind(p.conn.requests(), 1, wl.Seat, 7);
+    const keyboard = try seat.getKeyboard(p.conn.requests());
     var keymap: Keymap = .{};
     try p.conn.setListener(keyboard, &keymap, Keymap.onEvent);
     try p.conn.flush();
@@ -113,15 +113,15 @@ test "a file descriptor from the client reaches the compositor" {
     var p: Pair = try .init();
     defer p.deinit();
 
-    const registry = try (wl.Display{ .id = .display }).getRegistry(&p.conn.session);
-    const shm = try registry.bind(&p.conn.session, 1, wl.Shm, 1);
+    const registry = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).getRegistry(p.conn.requests());
+    const shm = try registry.bind(p.conn.requests(), 1, wl.Shm, 1);
     try p.conn.flush();
     try p.drain();
 
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
     defer _ = linux.close(pipe[0]);
-    _ = try shm.createPool(&p.conn.session, pipe[1], 4096);
+    _ = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
     try p.conn.flush();
     // Sent, so the client's copy may go.
     _ = linux.close(pipe[1]);
@@ -143,8 +143,8 @@ test "a file descriptor from the client reaches the compositor" {
 test "more descriptors than one sendmsg carries are all delivered" {
     var p: Pair = try .init();
     defer p.deinit();
-    const registry = try (wl.Display{ .id = .display }).getRegistry(&p.conn.session);
-    const shm = try registry.bind(&p.conn.session, 1, wl.Shm, 1);
+    const registry = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).getRegistry(p.conn.requests());
+    const shm = try registry.bind(p.conn.requests(), 1, wl.Shm, 1);
     try p.conn.flush();
     try p.drain();
 
@@ -153,7 +153,7 @@ test "more descriptors than one sendmsg carries are all delivered" {
     defer _ = linux.close(pipe[0]);
     defer _ = linux.close(pipe[1]);
     const count = protocol.wire.max_fds_out + 12;
-    for (0..count) |_| _ = try shm.createPool(&p.conn.session, pipe[1], 4096);
+    for (0..count) |_| _ = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
     try p.conn.flush();
 
     var bytes: [16 * count]u8 = undefined;
@@ -169,12 +169,12 @@ test "more descriptors than one sendmsg carries are all delivered" {
 test "a protocol error comes out of dispatch" {
     var p: Pair = try .init();
     defer p.deinit();
-    const registry = try (wl.Display{ .id = .display }).getRegistry(&p.conn.session);
-    const compositor = try registry.bind(&p.conn.session, 1, wl.Compositor, 6);
+    const registry = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).getRegistry(p.conn.requests());
+    const compositor = try registry.bind(p.conn.requests(), 1, wl.Compositor, 6);
     try p.send(.display, &wl.Display.interface, 0, &.{ .{ .object = compositor.id }, .{ .uint = 0 }, .{ .string = "no" } }, &.{});
 
     try testing.expectError(error.ProtocolError, p.conn.dispatch());
-    const e = p.conn.session.protocol_error.?;
+    const e = p.conn.protocolError().?;
     try testing.expectEqual(compositor.id, e.object);
     try testing.expectEqualStrings("wl_compositor", e.interface.?.name);
     try testing.expectEqualStrings("no", e.message);
@@ -193,7 +193,7 @@ test "sending to a compositor that went away is an error" {
     defer p.deinit();
     _ = linux.close(p.server);
     p.server = -1;
-    _ = try (wl.Display{ .id = .display }).sync(&p.conn.session);
+    _ = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
     try testing.expectError(error.ConnectionClosed, p.conn.flush());
 }
 
@@ -214,18 +214,50 @@ test "connecting finds the socket the environment names" {
     try environ.put("XDG_RUNTIME_DIR", runtime_dir);
     try environ.put("WAYLAND_DISPLAY", "wayland-test");
 
-    var conn: Connection = try .connect(testing.allocator, testing.io, &environ);
-    defer conn.deinit();
+    const fixture = try @import("client").TestOwner.connect(testing.allocator, testing.io, &environ);
+    defer fixture.deinit();
     const accepted = try server.accept(testing.io);
     defer accepted.close(testing.io);
 
     try environ.put("WAYLAND_DISPLAY", "wayland-missing");
-    try testing.expectError(error.FileNotFound, Connection.connect(testing.allocator, testing.io, &environ));
+    try testing.expectError(error.FileNotFound, @import("client").TestOwner.connect(testing.allocator, testing.io, &environ));
 
     var bare: std.process.Environ.Map = .init(testing.allocator);
     defer bare.deinit();
-    try testing.expectError(error.NoRuntimeDir, Connection.connect(testing.allocator, testing.io, &bare));
+    try testing.expectError(error.NoRuntimeDir, @import("client").TestOwner.connect(testing.allocator, testing.io, &bare));
 
     try bare.put("WAYLAND_SOCKET", "not a number");
-    try testing.expectError(error.InvalidWaylandSocket, Connection.connect(testing.allocator, testing.io, &bare));
+    try testing.expectError(error.InvalidWaylandSocket, @import("client").TestOwner.connect(testing.allocator, testing.io, &bare));
+}
+
+test "R4 constructor consumes descriptor on allocation failure" {
+    var sockets: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+    defer _ = linux.close(sockets[1]);
+    defer if (linux.errno(linux.fcntl(sockets[0], linux.F.GETFD, 0)) != .BADF) {
+        _ = linux.close(sockets[0]);
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, @import("client").TestOwner.fromFd(failing.allocator(), testing.io, sockets[0]));
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(sockets[0], linux.F.GETFD, 0)));
+}
+
+test "R4 unread received descriptor closes even when no allocation is possible" {
+    var sockets: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+    defer _ = linux.close(sockets[1]);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const fixture = try @import("client").TestOwner.fromFd(failing.allocator(), testing.io, sockets[0]);
+    const conn = fixture.conn;
+    var pipe_fds: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe_fds, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe_fds[1]);
+    defer if (linux.errno(linux.fcntl(pipe_fds[0], linux.F.GETFD, 0)) != .BADF) {
+        _ = linux.close(pipe_fds[0]);
+    };
+    try conn.testSession().receivedFd(pipe_fds[0]);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    fixture.deinit();
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(pipe_fds[0], linux.F.GETFD, 0)));
 }

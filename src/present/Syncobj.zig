@@ -41,7 +41,7 @@ pub fn init(conn: *Connection, manager: wp.LinuxDrmSyncobjManagerV1) Syncobj {
 /// Imports the DRM syncobj timeline `fd` refers to. The request is sent
 /// before this returns, and `fd` stays the caller's: close it whenever.
 pub fn importTimeline(s: Syncobj, fd: std.posix.fd_t) !Timeline {
-    const object = try s.manager.importTimeline(&s.conn.session, fd);
+    const object = try s.manager.importTimeline(s.conn.requests(), .{ .duplicate = fd });
     try s.conn.flush();
     return .{ .object = object };
 }
@@ -52,7 +52,7 @@ pub const Timeline = struct {
     /// The compositor may still be waiting on points of it; destroying the
     /// object does not cancel those.
     pub fn destroy(t: Timeline, conn: *Connection) !void {
-        try t.object.destroy(&conn.session);
+        try t.object.destroy(conn.requests());
     }
 };
 

@@ -83,8 +83,8 @@ pub const Plane = struct {
 /// Starts listening to `object`, which the consumer has bound. `conn` must
 /// stay where it is for as long as this does.
 pub fn create(gpa: Allocator, conn: *Connection, object: zwp.LinuxDmabufV1) !*Dmabuf {
-    const s = &conn.session;
-    const version = s.versionOf(object.id) orelse return error.InvalidObject;
+    const s = conn.requests();
+    const version = s.versionOf(.{ .id = object.id, .stamp = object.stamp }) orelse return error.InvalidObject;
     const d = try gpa.create(Dmabuf);
     errdefer gpa.destroy(d);
 
@@ -130,7 +130,7 @@ pub fn supports(d: *const Dmabuf, format: Format) bool {
 /// The caller destroys it.
 pub fn surfaceFeedback(d: *Dmabuf, surface: wl.Surface) !*Feedback {
     if (d.version < 4) return error.UnsupportedVersion;
-    const object = try d.object.getSurfaceFeedback(&d.conn.session, surface);
+    const object = try d.object.getSurfaceFeedback(d.conn.requests(), surface);
     return Feedback.create(d.gpa, d.conn, object);
 }
 

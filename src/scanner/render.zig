@@ -13,7 +13,7 @@
 //!   `enum(u32)`, or a `packed struct(u32)` of flags for a bitfield;
 //! - `Event`, a tagged union of everything the compositor can send it, with
 //!   a `decode` that makes one from a `protocol.Message`;
-//! - a method per request, which queues it on a `protocol.Session`. One that
+//! - a method per request, which queues it through a checked backend request borrow. One that
 //!   creates an object returns it, typed.
 //!
 //! Nothing generated does any I/O, so the bindings import only `protocol`.
@@ -195,7 +195,7 @@ const Renderer = struct {
         const i = placement.interface;
         try writeDoc(w, i.description, .{});
         try w.print("pub const {f} = struct {{\n", .{std.zig.fmtId(placement.type_name)});
-        try w.writeAll("id: protocol.ObjectId,\n\n");
+        try w.writeAll("id: protocol.ObjectId,\nstamp: u64,\n\n");
 
         try w.print("pub const interface: protocol.Interface = .{{\n.name = \"{s}\",\n.version = {d},\n", .{ i.name, i.version });
         try w.writeAll(".requests = &.{\n");
@@ -338,7 +338,7 @@ const Renderer = struct {
             .object, .new_id => if (r.objectPath(arg)) |path|
                 (if (arg.allow_null and arg.type == .object) try std.fmt.allocPrint(r.arena, "?{s}", .{path}) else path)
             else
-                "protocol.ObjectId",
+                (if (arg.allow_null and arg.type == .object) "?protocol.Handle" else "protocol.Handle"),
             .array => "[]const u8",
             .fd => "protocol.Fd",
         };
@@ -359,10 +359,11 @@ const Renderer = struct {
             \\
             \\/// The typed form of an event the session has decoded for an
             \\/// object of this interface.
-            \\pub fn decode(msg: protocol.Message) error{InvalidOpcode}!Event {
-            \\return switch (msg.opcode) {
+            \\pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
             \\
         );
+        try w.print("if (!msg.matches(&{s}.interface)) return error.InvalidObject;\n", .{placement.path});
+        try w.writeAll("return switch (msg.opcode) {\n");
         for (i.events, 0..) |m, opcode| {
             try w.print("{d} => .{{ .{f} = .{{", .{ opcode, std.zig.fmtId(m.name) });
             for (m.args, 0..) |a, n| {
@@ -392,13 +393,11 @@ const Renderer = struct {
         switch (a.type) {
             .int, .uint, .fixed, .array, .fd => try w.print("msg.args[{d}].{t}", .{ n, a.type }),
             .string => try w.print("msg.args[{d}].string{s}", .{ n, if (a.allow_null) "" else ".?" }),
-            .object => if (r.objectPath(a) == null)
-                try w.print("msg.args[{d}].object", .{n})
-            else if (a.allow_null)
-                try w.print("if (msg.args[{d}].object == .null) null else .{{ .id = msg.args[{d}].object }}", .{ n, n })
+            .object => if (a.allow_null)
+                try w.print("if (msg.args[{d}].object == .null) null else .{{ .id = msg.args[{d}].object, .stamp = msg.arg_stamps[{d}] }}", .{ n, n, n })
             else
-                try w.print(".{{ .id = msg.args[{d}].object }}", .{n}),
-            .new_id => try w.print(".{{ .id = msg.args[{d}].new_id }}", .{n}),
+                try w.print(".{{ .id = msg.args[{d}].object, .stamp = msg.arg_stamps[{d}] }}", .{ n, n }),
+            .new_id => try w.print(".{{ .id = msg.args[{d}].new_id, .stamp = msg.arg_stamps[{d}] }}", .{ n, n }),
         }
     }
 
@@ -422,13 +421,13 @@ const Renderer = struct {
         const version_param = if (bare_new_id) try uniqueName(r.arena, &taken, "version") else "";
 
         try writeDoc(w, m.description, .{ .since = m.since, .deprecated_since = m.deprecated_since, .destructor = m.destructor, .args = m.args });
-        try w.print("pub fn {f}(self: {f}, session: *protocol.Session", .{ std.zig.fmtId(try camel(r.arena, m.name, false)), std.zig.fmtId(placement.type_name) });
+        try w.print("pub fn {f}(self: {f}, session: anytype", .{ std.zig.fmtId(try camel(r.arena, m.name, false)), std.zig.fmtId(placement.type_name) });
         for (m.args, names) |a, name| {
             if (a.type == .new_id) {
                 if (bare_new_id) try w.print(", comptime {s}: type, {s}: u32", .{ type_param, version_param });
                 continue;
             }
-            try w.print(", {f}: {s}", .{ std.zig.fmtId(name), try r.argType(placement, a) });
+            try w.print(", {f}: {s}", .{ std.zig.fmtId(name), if (a.type == .fd) "protocol.SendFd" else try r.argType(placement, a) });
         }
         const return_type = if (new_id) |a|
             (if (bare_new_id) type_param else r.objectPath(a).?)
@@ -439,14 +438,14 @@ const Renderer = struct {
         if (new_id) |a| {
             const name = names[indexOfArg(m, a)];
             if (bare_new_id) {
-                try w.print("const {f} = try session.newId(&{s}.interface, {s});\n", .{ std.zig.fmtId(name), type_param, version_param });
+                try w.print("const {f} = try session.reserve(&{s}.interface, {s});\n", .{ std.zig.fmtId(name), type_param, version_param });
             } else {
-                try w.print("const {f} = try session.newChild(self.id, &{s}.interface);\n", .{ std.zig.fmtId(name), r.objectPath(a).? });
+                try w.print("const {f} = try session.reserveChild(protocol.handle(self), &{s}.interface);\n", .{ std.zig.fmtId(name), r.objectPath(a).? });
             }
-            try w.print("errdefer session.forget({f});\n", .{std.zig.fmtId(name)});
+            try w.print("errdefer session.abortReservation({f});\n", .{std.zig.fmtId(name)});
         }
 
-        try w.print("try session.request(self.id, {d}, &.{{", .{opcode});
+        try w.print("try session.requestKnown(protocol.handle(self), &@This().interface, {d}, &.{{", .{opcode});
         for (m.args, names) |a, name| {
             const id = std.zig.fmtId(name);
             try w.writeAll(" ");
@@ -464,10 +463,7 @@ const Renderer = struct {
             }
             switch (a.type) {
                 .int, .uint, .fixed, .string, .array, .fd => try w.print(".{{ .{t} = {f} }},", .{ a.type, id }),
-                .object => if (r.objectPath(a) == null)
-                    try w.print(".{{ .object = {f} }},", .{id})
-                else
-                    try w.print(".{{ .object = protocol.objectId({f}) }},", .{id}),
+                .object => try w.print(".{{ .object = protocol.handle({f}) }},", .{id}),
                 .new_id => if (bare_new_id)
                     try w.print(".{{ .string = {s}.interface.name }}, .{{ .uint = {s} }}, .{{ .new_id = {f} }},", .{ type_param, version_param, id })
                 else
@@ -475,7 +471,10 @@ const Renderer = struct {
             }
         }
         try w.writeAll(" });\n");
-        if (new_id) |a| try w.print("return .{{ .id = {f} }};\n", .{std.zig.fmtId(names[indexOfArg(m, a)])});
+        if (new_id) |a| {
+            const name = std.zig.fmtId(names[indexOfArg(m, a)]);
+            try w.print("return .{{ .id = {f}.id, .stamp = {f}.stamp }};\n", .{ name, name });
+        }
         try w.writeAll("}\n\n");
     }
 
@@ -657,6 +656,7 @@ test "a small protocol renders as expected" {
         \\    ///   Indented.
         \\    pub const Thing = struct {
         \\        id: protocol.ObjectId,
+        \\        stamp: u64,
         \\
         \\        pub const interface: protocol.Interface = .{
         \\            .name = "tst_thing",
@@ -701,7 +701,8 @@ test "a small protocol renders as expected" {
         \\
         \\            /// The typed form of an event the session has decoded for an
         \\            /// object of this interface.
-        \\            pub fn decode(msg: protocol.Message) error{InvalidOpcode}!Event {
+        \\            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+        \\                if (!msg.matches(&tst.Thing.interface)) return error.InvalidObject;
         \\                return switch (msg.opcode) {
         \\                    0 => .{ .@"error" = .{
         \\                        .flags = @bitCast(msg.args[0].uint),
@@ -713,21 +714,21 @@ test "a small protocol renders as expected" {
         \\        };
         \\
         \\        /// - `id`: the new thing
-        \\        pub fn makeChild(self: Thing, session: *protocol.Session, mode: tst.Thing.Mode, other: ?tst.Thing) protocol.Session.RequestError!tst.Thing {
-        \\            const id = try session.newChild(self.id, &tst.Thing.interface);
-        \\            errdefer session.forget(id);
-        \\            try session.request(self.id, 0, &.{
+        \\        pub fn makeChild(self: Thing, session: anytype, mode: tst.Thing.Mode, other: ?tst.Thing) protocol.Session.RequestError!tst.Thing {
+        \\            const id = try session.reserveChild(protocol.handle(self), &tst.Thing.interface);
+        \\            errdefer session.abortReservation(id);
+        \\            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
         \\                .{ .new_id = id },
         \\                .{ .uint = @backingInt(mode) },
-        \\                .{ .object = protocol.objectId(other) },
+        \\                .{ .object = protocol.handle(other) },
         \\            });
-        \\            return .{ .id = id };
+        \\            return .{ .id = id.id, .stamp = id.stamp };
         \\        }
         \\
         \\        /// Since version 2.
         \\        /// Destroys the object.
-        \\        pub fn destroy(self: Thing, session: *protocol.Session) protocol.Session.RequestError!void {
-        \\            try session.request(self.id, 1, &.{});
+        \\        pub fn destroy(self: Thing, session: anytype) protocol.Session.RequestError!void {
+        \\            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
         \\        }
         \\    };
         \\};
@@ -766,7 +767,7 @@ test "a request that binds whatever it is given" {
     );
     defer testing.allocator.free(source);
     try testing.expect(std.mem.find(u8, source,
-        \\pub fn bind(self: Registry, session: *protocol.Session, name: u32, comptime T: type, version_: u32, version: u32) protocol.Session.RequestError!T {
+        \\pub fn bind(self: Registry, session: anytype, name: u32, comptime T: type, version_: u32, version: u32) protocol.Session.RequestError!T {
     ) != null);
     try testing.expect(std.mem.find(u8, source,
         \\                .{ .uint = name },

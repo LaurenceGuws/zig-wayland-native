@@ -23,7 +23,7 @@ const std = @import("std");
 /// ```
 ///
 /// The generated file ends with a test that analyses every declaration in
-/// it, so `b.addTest(.{ .root_module = protocols })` checks that every
+/// it, so `b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = protocols })` checks that every
 /// binding compiles, not only the ones the program calls. That needs the
 /// module to have a target, which is what `target` is for; a module that is
 /// only ever imported can leave it out and take its importer's.
@@ -209,13 +209,13 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Compile everything without running it");
 
     for ([_]*std.Build.Module{ scanner, protocol, client, present, present_minimal }) |module| {
-        const t = b.addTest(.{ .root_module = module });
+        const t = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = module });
         test_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
 
     // The generated bindings, exercised against a session with no socket.
-    const bindings_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const bindings_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/bindings.zig"),
         .target = target,
         .optimize = optimize,
@@ -227,7 +227,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bindings_tests).step);
 
     // The client over a socketpair, with a fake compositor at the other end.
-    const client_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const client_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/client.zig"),
         .target = target,
         .optimize = optimize,
@@ -243,7 +243,7 @@ pub fn build(b: *std.Build) void {
     // client makes its system calls itself, and with libc linked
     // `std.posix.errno` reads libc's errno rather than the call's own result,
     // so a failure misread as a success shows only here.
-    const client_libc_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const client_libc_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/client.zig"),
         .target = target,
         .optimize = optimize,
@@ -257,7 +257,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(client_libc_tests).step);
 
     // Presentation, with the same fake compositor.
-    const present_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const present_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/present.zig"),
         .target = target,
         .optimize = optimize,
@@ -271,7 +271,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(present_tests).step);
 
     // dma-buf and explicit sync, with the same fake compositor.
-    const dmabuf_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const dmabuf_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/dmabuf.zig"),
         .target = target,
         .optimize = optimize,
@@ -296,7 +296,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     for ([_]*std.Build.Module{ bindings, everything }) |module| {
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = module })).step);
     }
 
     // -- examples ------------------------------------------------------------
@@ -381,7 +381,7 @@ pub fn build(b: *std.Build) void {
 
     // The server has tests of its own; without this they would never run.
     test_step.dependOn(&b.addRunArtifact(
-        b.addTest(.{ .root_module = docs_server.root_module }),
+        b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = docs_server.root_module }),
     ).step);
     check_step.dependOn(&docs_server.step);
 }

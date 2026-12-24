@@ -27,17 +27,20 @@ pub const Request = struct {
 };
 
 pub const Pair = struct {
-    conn: Connection,
+    conn: *Connection,
+    owner: *@import("client").TestOwner,
     server: Fd,
 
     pub fn init() !Pair {
         var fds: [2]i32 = undefined;
         try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-        return .{ .conn = try .fromFd(testing.allocator, testing.io, fds[0]), .server = fds[1] };
+        errdefer _ = linux.close(fds[1]);
+        const owner = try @import("client").TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+        return .{ .conn = owner.conn, .owner = owner, .server = fds[1] };
     }
 
     pub fn deinit(p: *Pair) void {
-        p.conn.deinit();
+        p.owner.deinit();
         if (p.server >= 0) _ = linux.close(p.server);
     }
 
@@ -106,7 +109,10 @@ pub const Pair = struct {
             .controllen = 0,
             .flags = 0,
         };
-        while (linux.errno(linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT)) == .SUCCESS) {}
+        while (true) {
+            const rc = linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        }
     }
 
     /// Every request the client has sent and not yet been read, parsed.

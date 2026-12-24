@@ -11,10 +11,11 @@ protocol XML into Zig bindings at build time, the wire protocol with the I/O
 taken out, and a client that speaks it over a Unix socket, file descriptors
 and all.
 
-The [API documentation][docs] is generated from the doc comments, which is
-where most of the explanation lives, and is published from `main`.
-
-[docs]: https://jeff.jcollie.page/zig-wayland-native/
+This maintained fork combines the upstream transport with Wattle's bounded
+connection, descriptor and object-lifetime work. See [UPSTREAM.md](UPSTREAM.md)
+for the exact provenance and retained upstream history. Generate current API
+documentation with `zig build docs`; the upstream documentation describes
+its own revision.
 
 ## Modules
 
@@ -32,17 +33,17 @@ the consumer's own bindings.
 
 The bindings the scanner generates are one more module, built in the
 consumer's own build, which imports only `protocol`. Each interface becomes a
-struct holding an object id: `wl_surface` is `wl.Surface`, `xdg_toplevel` is
+struct holding an object ID and process-local occurrence stamp: `wl_surface` is `wl.Surface`, `xdg_toplevel` is
 `xdg.Toplevel`. Each has its enums, as open `enum(u32)` types or, for a
 bitfield, a `packed struct(u32)` of flags; an `Event` union with a `decode`;
-and a method per request, which queues it on a `protocol.Session`. A request
+and a method per request, which queues it through the connection's `protocol.Requests` borrow. A request
 that creates an object returns it, typed, and `wl_registry.bind` takes the
 type to bind as a parameter.
 
 ## Usage
 
 ```console
-$ zig fetch --save git+https://git.jcollie.dev/jeff/zig-wayland-native.git
+$ zig fetch --save git+https://github.com/LaurenceGuws/zig-wayland-native.git#<reviewed-commit>
 ```
 
 In `build.zig`, `addProtocols` runs the scanner over the core protocol,
@@ -76,15 +77,19 @@ and then:
 
 ```zig
 const std = @import("std");
-const Connection = @import("wayland-client").Connection;
+const client = @import("wayland-client");
+const Connection = client.Connection;
 const wl = @import("wayland-protocols").wl;
 
 pub fn main(init: std.process.Init) !void {
-    var conn: Connection = try .connect(init.gpa, init.io, init.environ_map);
-    defer conn.deinit();
+    var domain = client.Domain.init(1);
+    defer domain.deinit() catch unreachable;
+    var owner: client.Owner = .{};
+    const conn = try owner.connect(&domain, init.gpa, init.environ_map, .{});
+    defer owner.close() catch unreachable;
 
-    const display: wl.Display = .{ .id = .display };
-    const registry = try display.getRegistry(&conn.session);
+    const display: wl.Display = .{ .id = .display, .stamp = conn.requests().display().stamp };
+    const registry = try display.getRegistry(conn.requests());
     try conn.setListener(registry, {}, onRegistryEvent);
     try conn.roundtrip();
 }
@@ -123,10 +128,10 @@ into the mapped memory; a GPU renderer that renders off-screen and reads back
 copies what it read. The loop is:
 
 ```zig
-const shm = try present.Shm.create(gpa, &conn, wl_shm);
+const shm = try present.Shm.create(gpa, conn, wl_shm);
 try conn.roundtrip(); // wl_shm announces its formats
-const pool = try present.BufferPool.create(gpa, &conn, shm, .{});
-const presenter = try present.Presenter.create(gpa, &conn, surface);
+const pool = try present.BufferPool.create(gpa, conn, shm, .{});
+const presenter = try present.Presenter.create(gpa, conn, surface);
 
 while (running) {
     if (presenter.ready()) {
@@ -197,22 +202,24 @@ the root of that release. A protocol file of the consumer's own is any
 
 ## Design
 
-**The protocol has no I/O in it.** `protocol.Session` takes bytes and file
-descriptors in and hands events out; it queues requests as bytes and
-descriptors for somebody else to send. It cannot even close a descriptor.
-That is what lets every part of the protocol be tested with byte slices, and
-it leaves `client` with nothing but the socket.
+**The protocol has no socket I/O in it.** `protocol.Session` decodes input
+and queues requests. The Linux connection supplies narrow descriptor
+operations; socketless fixtures use synthetic descriptors. Production
+callers borrow `Requests` rather than the session's internal state.
 
-**Ownership of file descriptors is explicit.** A descriptor passed to a
-request is borrowed until it has been sent — `Connection.flush` — and the
-caller closes it afterwards. A descriptor in an event belongs to the listener
-that receives it. One in an event nobody is listening for, or one addressed
-to an object already destroyed, is closed by the connection.
+**Connection and descriptor ownership are explicit.** A stable `Domain` and
+`Owner` admit one live connection occurrence per owner. Generated FD
+requests take `SendFd`: `.duplicate` borrows the original only during
+admission, `.move` transfers an exclusively owned slot on successful
+admission and clears it to -1, and `.fixture` is socketless-only.
+Queued live references belong to the connection until transfer or teardown.
+A received descriptor belongs to the listener that accepts it; abandoned
+or discarded descriptors are closed by the wire owner.
 
 **Ids are not reused early.** An object the client destroys stays a zombie
 until the compositor confirms with `delete_id`, so that events already on
 their way to it are recognized and dropped rather than delivered to whatever
-took the id next. A listener lives in the object's entry and goes with it.
+took the id next. A listener lives in the object's exact stamped occurrence. Selected one-new-id late events have explicit bounded retirement policy, independent of generic zombie behavior.
 
 **The input is hostile.** Every length the compositor sends is checked
 against what arrived before it is used; a server id out of sequence is
@@ -221,9 +228,8 @@ with an error, never a panic.
 
 **The standard library's `sendmsg` cannot be used.** `std.Io.net` can carry
 ancillary data, but always names a destination address, and Linux refuses one
-on a connected stream socket with `EISCONN`. The socket is connected through
-`std.Io.net` and then read and written with `sendmsg(2)` and `recvmsg(2)`
-directly, which is why `client` is Linux-only.
+on a connected stream socket with `EISCONN`. The Linux client owns socket admission and one-attempt nonblocking
+`sendmsg(2)` / `recvmsg(2)`; the caller owns readiness, deadlines and cancellation.
 
 **libwayland's limits are kept.** A message is at most 4096 bytes, and one
 `sendmsg` carries at most 28 descriptors, split at a message boundary when
@@ -244,6 +250,7 @@ $ ./tools/headless.sh
 - `tests/client.zig` plays the compositor at the other end of a socketpair:
   globals, a round trip, descriptors in both directions — including more than
   one `sendmsg` carries — protocol errors, and a compositor that goes away.
+  The client suite runs with and without libc.
 - `tests/present.zig` does the same for presentation: formats, the pixels
   the compositor maps, buffers held and released, resizing, damage and
   scale, and frame pacing.
@@ -292,59 +299,22 @@ WebAssembly at runtime, which a browser refuses to do from a `file://` page.
 
 ## Repository
 
-The repository's home is my Forgejo instance at
-[git.jcollie.dev/jeff/zig-wayland-native](https://git.jcollie.dev/jeff/zig-wayland-native),
-which is where CI runs.
+The canonical maintained fork is
+[LaurenceGuws/zig-wayland-native](https://github.com/LaurenceGuws/zig-wayland-native).
+The original upstream is Jeffrey C. Ollie's
+[zig-wayland-native](https://git.jcollie.dev/jeff/zig-wayland-native).
+The upstream lineage and license remain intact.
 
 ```console
-$ git clone https://git.jcollie.dev/jeff/zig-wayland-native.git
+$ git clone https://github.com/LaurenceGuws/zig-wayland-native.git
 ```
 
-It is mirrored on Tangled at <https://tangled.org/jcollie.dev/zig-wayland-native>,
-and it is also published on [Radicle][radicle], a peer-to-peer forge built on
-git, where the copy needs no account and no server anyone has to keep running.
-The repository's identifier there is
-
-```
-rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
-```
-
-and this fetches it:
-
-```console
-$ rad clone rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
-```
-
-Any of the three is the whole project, on the `main` branch, with the same
-history.
-
-`rad clone` finds seeds through your local node's routing table rather than
-through a known host, so the node has to be running before it can find
-anything:
-
-```console
-$ rad node start
-```
-
-If you already have the repository and only want to help host it, seeding it
-tells your node to carry a copy for others:
-
-```console
-$ rad seed rad:z2YrD81MUHEHzo5WW2AZh9Kyo1TJH
-```
-
-[radicle]: https://radicle.xyz
-
-## Issues and contributions
-
-Report issues and send pull requests on the Tangled mirror,
-<https://tangled.org/jcollie.dev/zig-wayland-native>.
-[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, and what a
-change is expected to pass.
+The upstream mirror on [Tangled](https://tangled.org/jcollie.dev/zig-wayland-native)
+and its original Radicle identity retain the upstream project, not this fork's local changes.
 
 ## License
 
-MIT, and [REUSE](https://reuse.software/) compliant: `reuse lint` passes.
+MIT. The upstream notices and licensing metadata are retained.
 
 [zxml]: https://git.jcollie.dev/jeff/zxml
 
