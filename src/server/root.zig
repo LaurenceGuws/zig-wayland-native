@@ -14,7 +14,8 @@ const Id = protocol.ObjectId;
 pub const object_limit = 256;
 const global_name = 1;
 const shm_name = 2;
-const Object = enum { vacant, display, registry, fixes, shm, pool, buffer, retiring };
+const compositor_name = 3;
+const Object = enum { vacant, display, registry, fixes, shm, pool, buffer, compositor, surface, retiring };
 
 /// Private SHM backing admission, not a renderer. Slots retain independent
 /// wire-pool and buffer references until their final owning resource retires.
@@ -45,13 +46,32 @@ const Pool = struct {
 };
 
 const Buffer = struct {
-    id: Id,
+    id: ?Id,
+    pending_refs: usize = 0,
+    committed_refs: usize = 0,
     backing: usize,
     offset: usize,
     width: usize,
     height: usize,
     stride: usize,
     format: wl.Shm.Format,
+};
+
+pub const surface_limit = 32;
+const Attachment = struct {
+    buffer: usize,
+    x: i32,
+    y: i32,
+};
+const Pending = union(enum) {
+    unchanged,
+    detach,
+    attach: Attachment,
+};
+const Surface = struct {
+    id: Id,
+    pending: Pending = .unchanged,
+    committed: ?Attachment = null,
 };
 
 /// One exclusively transferred peer. The owner must keep this value stable and
@@ -66,6 +86,7 @@ pub const Peer = struct {
     shm_pools: bool = false,
     pools: [pool_limit]?Pool = @splat(null),
     buffers: [buffer_limit]?Buffer = @splat(null),
+    surfaces: [surface_limit]?Surface = @splat(null),
     outgoing: [wire.max_message_size * 2]u8 = undefined,
     outgoing_len: usize = 0,
     outgoing_head: usize = 0,
@@ -265,14 +286,108 @@ pub const Peer = struct {
         try peer.retire(id);
     }
 
-    fn destroyBuffer(peer: *Peer, id: Id) !void {
-        const slot = &peer.buffers[peer.findBuffer(id).?];
-        const backing = slot.*.?.backing;
+    fn releaseBuffer(peer: *Peer, index: usize) void {
+        const slot = &peer.buffers[index];
+        const buffer = &slot.*.?;
+        if (buffer.id != null or buffer.pending_refs != 0 or buffer.committed_refs != 0) return;
+        const backing = buffer.backing;
         slot.* = null;
         const pool = &peer.pools[backing].?;
         std.debug.assert(pool.buffer_refs > 0);
         pool.buffer_refs -= 1;
         peer.releaseBacking(backing);
+    }
+
+    fn destroyBuffer(peer: *Peer, id: Id) !void {
+        const index = peer.findBuffer(id).?;
+        const buffer = &peer.buffers[index].?;
+        buffer.id = null;
+        // A destroyed pending buffer has unspecified protocol behavior.
+        // Choose detach at the next commit, without changing current content.
+        for (&peer.surfaces) |*slot| {
+            if (slot.*) |*surface| {
+                if (surface.pending == .attach and surface.pending.attach.buffer == index) {
+                    surface.pending = .detach;
+                    std.debug.assert(buffer.pending_refs > 0);
+                    buffer.pending_refs -= 1;
+                }
+            }
+        }
+        peer.releaseBuffer(index);
+        try peer.retire(id);
+    }
+
+    fn findSurface(peer: *const Peer, id: Id) ?usize {
+        for (peer.surfaces, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+        return null;
+    }
+
+    fn createSurface(peer: *Peer, id: Id) !void {
+        const slot = for (&peer.surfaces) |*slot| {
+            if (slot.* == null) break slot;
+        } else return peer.refuse(.display, 2, "surface limit");
+        if (!try peer.validateNew(id)) return;
+        slot.* = .{ .id = id };
+        peer.objects[@backingInt(id)] = .surface;
+    }
+
+    fn dropPending(peer: *Peer, index: usize) void {
+        const buffer = &peer.buffers[index].?;
+        std.debug.assert(buffer.pending_refs > 0);
+        buffer.pending_refs -= 1;
+        peer.releaseBuffer(index);
+    }
+
+    fn dropCommitted(peer: *Peer, index: usize) !void {
+        const buffer = &peer.buffers[index].?;
+        std.debug.assert(buffer.committed_refs > 0);
+        buffer.committed_refs -= 1;
+        // There is no renderer. Release reports the final committed
+        // storage use ending, never a frame or presentation completion.
+        if (buffer.committed_refs == 0) {
+            if (buffer.id) |id| try peer.emit(id, &wl.Buffer.interface, 0, &.{});
+        }
+        peer.releaseBuffer(index);
+    }
+
+    fn attach(peer: *Peer, id: Id, buffer_id: Id, x: i32, y: i32) !void {
+        const surface = &peer.surfaces[peer.findSurface(id).?].?;
+        const pending: Pending = if (buffer_id == .null) .detach else blk: {
+            const index = peer.findBuffer(buffer_id) orelse return peer.refuse(.display, 0, "unknown buffer");
+            peer.buffers[index].?.pending_refs += 1;
+            break :blk .{ .attach = .{ .buffer = index, .x = x, .y = y } };
+        };
+        if (surface.pending == .attach) peer.dropPending(surface.pending.attach.buffer);
+        surface.pending = pending;
+    }
+
+    fn commitSurface(peer: *Peer, id: Id) !void {
+        const surface = &peer.surfaces[peer.findSurface(id).?].?;
+        if (surface.pending == .unchanged) return;
+        const old = surface.committed;
+        surface.committed = switch (surface.pending) {
+            .unchanged => unreachable,
+            .detach => null,
+            .attach => |attachment| blk: {
+                const buffer = &peer.buffers[attachment.buffer].?;
+                std.debug.assert(buffer.pending_refs > 0);
+                buffer.pending_refs -= 1;
+                buffer.committed_refs += 1;
+                break :blk attachment;
+            },
+        };
+        surface.pending = .unchanged;
+        // Acquire the next committed reference before ending the previous
+        // one, so recommit of the same buffer never emits an early release.
+        if (old) |attachment| try peer.dropCommitted(attachment.buffer);
+    }
+
+    fn destroySurface(peer: *Peer, id: Id) !void {
+        const slot = &peer.surfaces[peer.findSurface(id).?];
+        const surface = slot.*.?;
+        slot.* = null;
+        if (surface.pending == .attach) peer.dropPending(surface.pending.attach.buffer);
+        if (surface.committed) |attachment| try peer.dropCommitted(attachment.buffer);
         try peer.retire(id);
     }
 
@@ -354,6 +469,8 @@ pub const Peer = struct {
                 .shm => &wl.Shm.interface,
                 .pool => &wl.ShmPool.interface,
                 .buffer => &wl.Buffer.interface,
+                .compositor => &wl.Compositor.interface,
+                .surface => &wl.Surface.interface,
                 else => return peer.refuse(.display, 0, "unknown object"),
             };
             if (h.opcode >= iface.requests.len or iface.requests[h.opcode].since > 1)
@@ -381,8 +498,10 @@ pub const Peer = struct {
                         const id = args[0].new_id;
                         if (try peer.admit(id, .registry)) {
                             try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global_name }, .{ .string = wl.Fixes.interface.name }, .{ .uint = 1 } });
-                            if (peer.shm_pools)
+                            if (peer.shm_pools) {
                                 try peer.emit(id, &core.registry, 0, &.{ .{ .uint = shm_name }, .{ .string = wl.Shm.interface.name }, .{ .uint = 1 } });
+                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = compositor_name }, .{ .string = wl.Compositor.interface.name }, .{ .uint = 1 } });
+                            }
                         }
                     },
                     else => unreachable,
@@ -398,6 +517,8 @@ pub const Peer = struct {
                             try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
                             try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
                         }
+                    } else if (peer.shm_pools and args[0].uint == compositor_name and std.mem.eql(u8, name, wl.Compositor.interface.name)) {
+                        _ = try peer.admit(args[3].new_id, .compositor);
                     } else return peer.refuse(h.object, 0, "unknown global or version");
                 },
                 .fixes => switch (h.opcode) {
@@ -417,6 +538,16 @@ pub const Peer = struct {
                     else => unreachable,
                 },
                 .buffer => try peer.destroyBuffer(h.object),
+                .compositor => switch (h.opcode) {
+                    0 => try peer.createSurface(args[0].new_id),
+                    else => return peer.refuse(.display, 1, "region unsupported"),
+                },
+                .surface => switch (h.opcode) {
+                    0 => try peer.destroySurface(h.object),
+                    1 => try peer.attach(h.object, args[0].object, args[1].int, args[2].int),
+                    6 => try peer.commitSurface(h.object),
+                    else => return peer.refuse(.display, 1, "surface request unsupported"),
+                },
                 else => unreachable,
             }
             peer.incoming_len -= h.size;

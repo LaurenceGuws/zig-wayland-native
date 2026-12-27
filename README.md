@@ -76,10 +76,25 @@ Per peer: at most 28 queued descriptors, eight retained backing slots (even
 after the pool resource is destroyed), 16 MiB per backing and 64 buffers.
 Malformed requests, truncation and surplus descriptors on refusal/disconnect
 are cleaned up. The default peer still rejects unexpected descriptors. No
-FD-bearing event transport, other pixel formats, surface attachment, rendering
-or buffer-release events are provided.
+FD-bearing event transport or other pixel formats are provided.
 
-No application surfaces, seat, server-created IDs or rendering are provided.
+The same private entry advertises `wl_compositor` version 1 for
+`wl_surface` creation, attach, commit and destruction only. At most 32 live
+surfaces hold distinct pending and committed references to exact buffer
+records; an absent attach on commit retains committed content, a null attach
+detaches only on commit, and an overwritten pending attachment never signals
+release. Attach records version-1 x/y offsets. Committed references retain
+backing even after the associated wire buffer is destroyed, without binding
+to a reused numeric ID. Destroying a pending buffer selects detach at its
+next commit (the protocol leaves this case unspecified). A still-live wire
+buffer receives release only when its final committed use ends on replacement,
+detach or surface destruction. This is a storage-lifetime event, not rendering
+or presentation; recommit of the same buffer and uncommitted destruction do
+not signal release. Peer disconnect retires all remaining storage.
+
+Region, damage, frame and region-state requests are refused in this private
+surface subset. No renderer, rendering release or presentation simulation,
+input, seat, server-created IDs or Wattle dependency is provided.
 The turn is nonblocking, but no public reactor, scheduling/fairness contract,
 event routing, production resource policy or compatibility promise is made.
 This is a private local protocol qualification, not a production server API.

@@ -20,6 +20,7 @@ const Trace = struct {
     globals: usize = 0,
     name: u32 = 0,
     shm_name: u32 = 0,
+    compositor_name: u32 = 0,
     callback: u32 = 0,
     done: usize = 0,
 
@@ -32,6 +33,8 @@ const Trace = struct {
                     t.globals += 1;
                 } else if (std.mem.eql(u8, g.interface, "wl_shm")) {
                     t.shm_name = g.name;
+                } else if (std.mem.eql(u8, g.interface, "wl_compositor")) {
+                    t.compositor_name = g.name;
                 } else return error.UnexpectedGlobal;
             },
             else => return error.UnexpectedEvent,
@@ -735,4 +738,305 @@ test "detached buffer-owned backings still consume the exact backing limit" {
     _ = try conn.readSome();
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
+}
+
+fn compositorBind(peer: *server.Peer, conn: *Connection) !wl.Compositor {
+    const s = conn.requests();
+    const display: wl.Display = .{ .id = .display, .stamp = s.display().stamp };
+    const registry = try display.getRegistry(s);
+    var trace: Trace = .{};
+    try conn.setListener(registry, &trace, Trace.registry);
+    try pump(peer, conn);
+    try expect(trace.compositor_name != 0);
+    try conn.clearListener(registry);
+    return registry.bind(s, trace.compositor_name, wl.Compositor, 1);
+}
+
+fn surfaceIndex(peer: *const server.Peer, id: protocol.ObjectId) !usize {
+    for (peer.surfaces, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+    return error.MissingSurface;
+}
+
+const Releases = struct {
+    buffer: wl.Buffer,
+    count: usize = 0,
+    fn event(trace: *Releases, _: *Connection, buffer: wl.Buffer, value: wl.Buffer.Event) !void {
+        try equal(trace.buffer, buffer);
+        try expect(value == .release);
+        trace.count += 1;
+    }
+};
+
+test "actual attach is pending until commit, replacement and detach release only committed buffers" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const shm = try shmBind(&peer, conn);
+    const compositor = try compositorBind(&peer, conn);
+    const s = conn.requests();
+    var fd = try backing(4096);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    const pool = try shm.createPool(s, .{ .move = &fd }, 4096);
+    const a = try pool.createBuffer(s, 0, 8, 8, 32, .argb8888);
+    const b = try pool.createBuffer(s, 256, 8, 8, 32, .xrgb8888);
+    const surface = try compositor.createSurface(s);
+    const sibling = try compositor.createSurface(s);
+    var ar: Releases = .{ .buffer = a };
+    var br: Releases = .{ .buffer = b };
+    try conn.setListener(a, &ar, Releases.event);
+    try conn.setListener(b, &br, Releases.event);
+    try pump(&peer, conn);
+    const ai = try bufferIndex(&peer, a.id);
+    const bi = try bufferIndex(&peer, b.id);
+    const si = try surfaceIndex(&peer, surface.id);
+    const ti = try surfaceIndex(&peer, sibling.id);
+    try expect(peer.surfaces[si].?.pending == .unchanged and peer.surfaces[si].?.committed == null);
+
+    try surface.attach(s, a, -2, 4);
+    try pump(&peer, conn);
+    try equal(ai, peer.surfaces[si].?.pending.attach.buffer);
+    try expect(peer.surfaces[si].?.committed == null);
+    try equal(@as(usize, 1), peer.buffers[ai].?.pending_refs);
+    try equal(@as(usize, 0), ar.count);
+
+    try surface.attach(s, b, 3, -5);
+    try pump(&peer, conn);
+    try equal(@as(usize, 0), peer.buffers[ai].?.pending_refs);
+    try equal(@as(usize, 0), ar.count);
+    try equal(bi, peer.surfaces[si].?.pending.attach.buffer);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    const committed = peer.surfaces[si].?.committed.?;
+    try equal(bi, committed.buffer);
+    try equal([2]i32{ 3, -5 }, .{ committed.x, committed.y });
+    try expect(peer.surfaces[si].?.pending == .unchanged);
+    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try equal(@as(usize, 0), br.count);
+    try surface.commit(s);
+    try surface.attach(s, b, 0, 0);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try equal(@as(usize, 0), br.count);
+
+    try surface.attach(s, a, 0, 0);
+    try pump(&peer, conn);
+    try equal(bi, peer.surfaces[si].?.committed.?.buffer);
+    try equal(@as(usize, 0), br.count);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), br.count);
+    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
+    try surface.attach(s, null, 0, 0);
+    try pump(&peer, conn);
+    try expect(peer.surfaces[si].?.pending == .detach and peer.surfaces[si].?.committed != null);
+    try equal(@as(usize, 0), ar.count);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    try expect(peer.surfaces[si].?.committed == null);
+    try equal(@as(usize, 1), ar.count);
+
+    // Conservative shared use: a second committed surface keeps storage
+    // held until its own final reference ends. Never claim presentation.
+    try surface.attach(s, b, 0, 0);
+    try surface.commit(s);
+    try sibling.attach(s, b, 0, 0);
+    try sibling.commit(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 2), peer.buffers[bi].?.committed_refs);
+    try surface.destroy(s);
+    try pump(&peer, conn);
+    try expect(peer.surfaces[si] == null);
+    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try equal(@as(usize, 1), br.count);
+    const fresh_surface = try compositor.createSurface(s);
+    try equal(surface.id, fresh_surface.id);
+    try expect(surface.stamp != fresh_surface.stamp);
+    try pump(&peer, conn);
+    const fresh_index = try surfaceIndex(&peer, fresh_surface.id);
+    try expect(peer.surfaces[fresh_index].?.committed == null and peer.surfaces[fresh_index].?.pending == .unchanged);
+    try fresh_surface.attach(s, a, 0, 0);
+    try fresh_surface.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), ar.count);
+    try equal(@as(usize, 1), br.count);
+    try equal(@as(usize, 0), peer.buffers[ai].?.pending_refs);
+    try sibling.destroy(s);
+    try pump(&peer, conn);
+    try expect(peer.surfaces[ti] == null);
+    try equal(@as(usize, 2), br.count);
+    try a.destroy(s);
+    try b.destroy(s);
+    try pool.destroy(s);
+    try pump(&peer, conn);
+}
+
+test "destroyed committed buffer retains exact backing through numeric ID reuse" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    var owner: ?*client.TestOwner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer if (owner) |value| value.deinit();
+    const conn = owner.?.conn;
+    const shm = try shmBind(&peer, conn);
+    const compositor = try compositorBind(&peer, conn);
+    const s = conn.requests();
+    var fd = try backing(4096);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    var next_fd = try backing(4096);
+    defer if (next_fd >= 0) {
+        _ = linux.close(next_fd);
+    };
+    const old_pool = try shm.createPool(s, .{ .move = &fd }, 4096);
+    const old = try old_pool.createBuffer(s, 0, 8, 8, 32, .argb8888);
+    const next_pool = try shm.createPool(s, .{ .move = &next_fd }, 4096);
+    const surface = try compositor.createSurface(s);
+    try surface.attach(s, old, 0, 0);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    const old_witness = try PoolWitness.get(&peer, old_pool.id);
+    const new_witness = try PoolWitness.get(&peer, next_pool.id);
+    const previous = try bufferIndex(&peer, old.id);
+    const si = try surfaceIndex(&peer, surface.id);
+    try old_pool.destroy(s);
+    try old.destroy(s);
+    try pump(&peer, conn);
+    try expect(peer.buffers[previous].?.id == null);
+    try equal(previous, peer.surfaces[si].?.committed.?.buffer);
+    try old_witness.live();
+
+    const replacement = try next_pool.createBuffer(s, 0, 8, 8, 32, .xrgb8888);
+    try equal(old.id, replacement.id);
+    try expect(old.stamp != replacement.stamp);
+    try surface.attach(s, replacement, 0, 0);
+    try pump(&peer, conn);
+    const replacement_index = try bufferIndex(&peer, replacement.id);
+    try expect(replacement_index != previous);
+    try equal(previous, peer.surfaces[si].?.committed.?.buffer);
+    try old_witness.live();
+    try surface.commit(s);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.buffers[previous] == null);
+    try old_witness.retired();
+    try equal(replacement_index, peer.surfaces[si].?.committed.?.buffer);
+    try new_witness.live();
+
+    // A committed ref outlives both wire resource destructors and then
+    // disconnect closes the final backing, without a late release to a dead ID.
+    try replacement.destroy(s);
+    try next_pool.destroy(s);
+    try pump(&peer, conn);
+    try expect(peer.buffers[replacement_index].?.id == null);
+    try new_witness.live();
+    owner.?.deinit();
+    owner = null;
+    try testing.expectError(error.ConnectionClosed, peer.turn());
+    try new_witness.retired();
+}
+
+test "destroyed pending buffer selects detach only at next commit" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const shm = try shmBind(&peer, conn);
+    const compositor = try compositorBind(&peer, conn);
+    const s = conn.requests();
+    var fd = try backing(4096);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    var other_fd = try backing(4096);
+    defer if (other_fd >= 0) {
+        _ = linux.close(other_fd);
+    };
+    const pool = try shm.createPool(s, .{ .move = &fd }, 4096);
+    const other_pool = try shm.createPool(s, .{ .move = &other_fd }, 4096);
+    const a = try pool.createBuffer(s, 0, 8, 8, 32, .argb8888);
+    const b = try other_pool.createBuffer(s, 0, 8, 8, 32, .xrgb8888);
+    const surface = try compositor.createSurface(s);
+    var ar: Releases = .{ .buffer = a };
+    try conn.setListener(a, &ar, Releases.event);
+    try surface.attach(s, a, 0, 0);
+    try surface.commit(s);
+    try surface.attach(s, b, 1, 1);
+    try pump(&peer, conn);
+    const si = try surfaceIndex(&peer, surface.id);
+    const ai = try bufferIndex(&peer, a.id);
+    const bi = try bufferIndex(&peer, b.id);
+    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
+    try equal(bi, peer.surfaces[si].?.pending.attach.buffer);
+    const pending_backing = try PoolWitness.get(&peer, other_pool.id);
+    try other_pool.destroy(s);
+    try b.destroy(s);
+    try pump(&peer, conn);
+    try pending_backing.retired();
+    try expect(peer.surfaces[si].?.pending == .detach);
+    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
+    try equal(@as(usize, 0), ar.count);
+    try surface.commit(s);
+    try pump(&peer, conn);
+    try expect(peer.surfaces[si].?.committed == null);
+    try equal(@as(usize, 1), ar.count);
+    try surface.destroy(s);
+    try a.destroy(s);
+    try pool.destroy(s);
+    try pump(&peer, conn);
+}
+
+test "private surface limit refuses before creating excess resource" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const compositor = try compositorBind(&peer, conn);
+    const s = conn.requests();
+    var surfaces: [server.surface_limit]wl.Surface = undefined;
+    for (&surfaces) |*surface| surface.* = try compositor.createSurface(s);
+    try pump(&peer, conn);
+    for (surfaces) |surface| _ = try surfaceIndex(&peer, surface.id);
+    const excess = try compositor.createSurface(s);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.terminal);
+    try testing.expectError(error.MissingSurface, surfaceIndex(&peer, excess.id));
+    try peer.turn();
+    _ = try conn.readSome();
+    try testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try equal(@as(u32, 2), conn.protocolError().?.code);
+}
+
+test "private surface does not fabricate frame callback delivery" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const compositor = try compositorBind(&peer, conn);
+    const surface = try compositor.createSurface(conn.requests());
+    var trace: Trace = .{};
+    const callback = try surface.frame(conn.requests());
+    try conn.setListener(callback, &trace, Trace.sync);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.terminal);
+    try peer.turn();
+    _ = try conn.readSome();
+    try testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try equal(protocol.ObjectId.display, conn.protocolError().?.object);
+    try equal(@as(u32, 1), conn.protocolError().?.code);
+    try equal(@as(usize, 0), trace.done);
 }

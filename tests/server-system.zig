@@ -8,6 +8,7 @@ const expect = std.testing.expect;
 const Trace = struct {
     name: u32 = 0,
     shm_name: u32 = 0,
+    compositor_name: u32 = 0,
     globals: u32 = 0,
     data: u32 = 0,
     dones: u32 = 0,
@@ -22,6 +23,8 @@ const Trace = struct {
             trace.globals += 1;
         } else if (std.mem.eql(u8, std.mem.span(interface), "wl_shm") and version == 1) {
             trace.shm_name = name;
+        } else if (std.mem.eql(u8, std.mem.span(interface), "wl_compositor") and version == 1) {
+            trace.compositor_name = name;
         }
     }
     fn removed(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
@@ -217,10 +220,10 @@ test "independent system client buffers retain backing after pool lifetime and r
     try equal([2]u32{ c.WL_SHM_FORMAT_ARGB8888, c.WL_SHM_FORMAT_XRGB8888 }, trace.formats);
     const before = try PoolObservation.get(&peer, pool_id);
     const ai = for (peer.buffers) |slot| {
-        if (slot != null and @backingInt(slot.?.id) == a_id) break slot.?;
+        if (slot != null and slot.?.id != null and @backingInt(slot.?.id.?) == a_id) break slot.?;
     } else return error.MissingBuffer;
     const bi = for (peer.buffers) |slot| {
-        if (slot != null and @backingInt(slot.?.id) == b_id) break slot.?;
+        if (slot != null and slot.?.id != null and @backingInt(slot.?.id.?) == b_id) break slot.?;
     } else return error.MissingBuffer;
     try equal(ai.backing, bi.backing);
     try equal(@as(usize, 2), peer.pools[ai.backing].?.buffer_refs);
@@ -296,4 +299,118 @@ test "system client observes unsupported format wire error" {
 }
 test "system client observes out-of-bounds extent wire error" {
     try invalidSystemBuffer(false);
+}
+
+const Releases = struct {
+    id: u32,
+    count: usize = 0,
+    fn release(context: ?*anyopaque, buffer: ?*c.struct_wl_buffer) callconv(.c) void {
+        const trace: *Releases = @ptrCast(@alignCast(context));
+        std.debug.assert(c.wl_proxy_get_id(@ptrCast(buffer)) == trace.id);
+        trace.count += 1;
+    }
+    const listener: c.struct_wl_buffer_listener = .{ .release = release };
+};
+
+test "system client observes pending replacement, commit, detach and final surface backing lifetime" {
+    var fds: [2]i32 = undefined;
+    try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
+    defer c.wl_display_disconnect(display);
+    var trace: Trace = .{};
+    const registry = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(registry);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
+    try drive(&peer, display, &trace, 1);
+    try expect(trace.compositor_name != 0);
+    const compositor: *c.struct_wl_compositor = @ptrCast(c.wl_registry_bind(registry, trace.compositor_name, &c.wl_compositor_interface, 1) orelse return error.Compositor);
+    defer c.wl_compositor_destroy(compositor);
+    const shm: *c.struct_wl_shm = @ptrCast(c.wl_registry_bind(registry, trace.shm_name, &c.wl_shm_interface, 1) orelse return error.Shm);
+    defer c.wl_shm_destroy(shm);
+    try equal(@as(c_int, 0), c.wl_shm_add_listener(shm, &Trace.shm_listener, &trace));
+    const fd = try makeBacking(4096);
+    defer _ = linux.close(fd);
+    const pool = c.wl_shm_create_pool(shm, fd, 4096) orelse return error.Pool;
+    const pool_id = c.wl_proxy_get_id(@ptrCast(pool));
+    const a = c.wl_shm_pool_create_buffer(pool, 0, 8, 8, 32, c.WL_SHM_FORMAT_ARGB8888) orelse return error.Buffer;
+    const b = c.wl_shm_pool_create_buffer(pool, 256, 8, 8, 32, c.WL_SHM_FORMAT_XRGB8888) orelse return error.Buffer;
+    var ar: Releases = .{ .id = c.wl_proxy_get_id(@ptrCast(a)) };
+    var br: Releases = .{ .id = c.wl_proxy_get_id(@ptrCast(b)) };
+    try equal(@as(c_int, 0), c.wl_buffer_add_listener(a, &Releases.listener, &ar));
+    try equal(@as(c_int, 0), c.wl_buffer_add_listener(b, &Releases.listener, &br));
+    const surface = c.wl_compositor_create_surface(compositor) orelse return error.Surface;
+    const sibling = c.wl_compositor_create_surface(compositor) orelse return error.Surface;
+    const surface_id = c.wl_proxy_get_id(@ptrCast(surface));
+    try drive(&peer, display, &trace, 2);
+    const index = for (peer.surfaces, 0..) |slot, i| {
+        if (slot != null and @backingInt(slot.?.id) == surface_id) break i;
+    } else return error.Surface;
+    const ai = for (peer.buffers, 0..) |slot, i| {
+        if (slot != null and slot.?.id != null and @backingInt(slot.?.id.?) == ar.id) break i;
+    } else return error.Buffer;
+    const bi = for (peer.buffers, 0..) |slot, i| {
+        if (slot != null and slot.?.id != null and @backingInt(slot.?.id.?) == br.id) break i;
+    } else return error.Buffer;
+    const backing = try PoolObservation.get(&peer, pool_id);
+
+    c.wl_surface_attach(surface, a, 1, -2);
+    try drive(&peer, display, &trace, 3);
+    try equal(ai, peer.surfaces[index].?.pending.attach.buffer);
+    try expect(peer.surfaces[index].?.committed == null);
+    c.wl_surface_attach(surface, b, -3, 4);
+    c.wl_surface_commit(surface);
+    try drive(&peer, display, &trace, 4);
+    try equal(@as(usize, 0), ar.count);
+    try equal(@as(usize, 0), br.count);
+    try equal(bi, peer.surfaces[index].?.committed.?.buffer);
+    try equal([2]i32{ -3, 4 }, .{ peer.surfaces[index].?.committed.?.x, peer.surfaces[index].?.committed.?.y });
+    c.wl_surface_attach(surface, b, 0, 0);
+    c.wl_surface_commit(surface);
+    c.wl_surface_commit(surface);
+    try drive(&peer, display, &trace, 5);
+    try equal(@as(usize, 0), br.count);
+    c.wl_surface_attach(surface, a, 0, 0);
+    try drive(&peer, display, &trace, 6);
+    try equal(@as(usize, 0), br.count);
+    try equal(bi, peer.surfaces[index].?.committed.?.buffer);
+    c.wl_surface_commit(surface);
+    try drive(&peer, display, &trace, 7);
+    try equal(@as(usize, 1), br.count);
+    c.wl_surface_attach(surface, null, 0, 0);
+    try drive(&peer, display, &trace, 8);
+    try equal(@as(usize, 0), ar.count);
+    c.wl_surface_commit(surface);
+    try drive(&peer, display, &trace, 9);
+    try equal(@as(usize, 1), ar.count);
+    try expect(peer.surfaces[index].?.committed == null);
+
+    c.wl_surface_attach(surface, b, 0, 0);
+    c.wl_surface_commit(surface);
+    c.wl_surface_attach(sibling, b, 0, 0);
+    c.wl_surface_commit(sibling);
+    try drive(&peer, display, &trace, 10);
+    try equal(@as(usize, 2), peer.buffers[bi].?.committed_refs);
+    c.wl_surface_destroy(surface);
+    try drive(&peer, display, &trace, 11);
+    try equal(@as(usize, 1), br.count);
+    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+
+    // Destroy both buffer wire resources and the pool; the surviving
+    // surface's committed reference alone keeps the backing live.
+    c.wl_shm_pool_destroy(pool);
+    c.wl_buffer_destroy(a);
+    c.wl_buffer_destroy(b);
+    try drive(&peer, display, &trace, 12);
+    try expect(peer.buffers[ai] == null and peer.buffers[bi].?.id == null);
+    try backing.live();
+    c.wl_surface_destroy(sibling);
+    try expect(c.wl_display_flush(display) >= 0);
+    try peer.turn();
+    try backing.retired();
+    try expect(peer.buffers[bi] == null);
+    try drive(&peer, display, &trace, 13);
+    try equal(@as(usize, 1), br.count);
+    try equal(@as(c_int, 0), c.wl_display_get_error(display));
 }
