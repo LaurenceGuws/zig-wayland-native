@@ -296,7 +296,22 @@ fn shmBind(peer: *server.Peer, conn: *Connection) !wl.Shm {
     try pump(peer, conn);
     try expect(trace.shm_name != 0);
     try conn.clearListener(registry);
-    return registry.bind(s, trace.shm_name, wl.Shm, 1);
+    const shm = try registry.bind(s, trace.shm_name, wl.Shm, 1);
+    const Formats = struct {
+        count: usize = 0,
+        fn event(f: *@This(), _: *Connection, _: wl.Shm, value: wl.Shm.Event) !void {
+            const wanted = [_]wl.Shm.Format{ .argb8888, .xrgb8888 };
+            try expect(f.count < wanted.len);
+            try equal(wanted[f.count], value.format.format);
+            f.count += 1;
+        }
+    };
+    var formats: Formats = .{};
+    try conn.setListener(shm, &formats, Formats.event);
+    try pump(peer, conn);
+    try equal(@as(usize, 2), formats.count);
+    try conn.clearListener(shm);
+    return shm;
 }
 
 test "typed pool accepts duplicate and move in order, resizes, retires and disconnects" {
@@ -434,6 +449,8 @@ test "fragmented pool request retains queued FD until complete request" {
     protocol.wire.encode(request[0..bind_size], registry, 0, bind_args);
     try write(fds[0], request[0..bind_size]);
     try peer.turn();
+    try peer.turn();
+    try equal(@as(usize, 24), linux.recvfrom(fds[0], &reply, reply.len, linux.MSG.DONTWAIT, null, null));
 
     var original = try backing(4096);
     defer if (original >= 0) {
@@ -522,7 +539,97 @@ test "pool capacity refusal retires every exact existing pool" {
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
 }
 
-test "private pool role refuses buffer creation and retires its backing" {
+fn bufferIndex(peer: *const server.Peer, id: protocol.ObjectId) !usize {
+    for (peer.buffers, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+    return error.MissingBuffer;
+}
+
+test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and final buffer retirement" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    var owner: ?*client.TestOwner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer if (owner) |value| value.deinit();
+    const conn = owner.?.conn;
+    const shm = try shmBind(&peer, conn);
+    const s = conn.requests();
+    const original = try backing(8192);
+    defer _ = linux.close(original);
+    const marker_a = [_]u8{ 0x12, 0x34, 0x56, 0x78 };
+    const marker_b = [_]u8{ 0x87, 0x65, 0x43, 0x21 };
+    try equal(marker_a.len, linux.pwrite(original, &marker_a, marker_a.len, 0));
+    try equal(marker_b.len, linux.pwrite(original, &marker_b, marker_b.len, 1024));
+
+    const pool = try shm.createPool(s, .{ .duplicate = original }, 4096);
+    const a = try pool.createBuffer(s, 0, 16, 16, 64, .argb8888);
+    const b = try pool.createBuffer(s, 1024, 16, 16, 64, .xrgb8888);
+    try pump(&peer, conn);
+    const before = try PoolWitness.get(&peer, pool.id);
+    const ai = try bufferIndex(&peer, a.id);
+    const bi = try bufferIndex(&peer, b.id);
+    const backing_index = peer.buffers[ai].?.backing;
+    try equal(backing_index, peer.buffers[bi].?.backing);
+    try equal(wl.Shm.Format.argb8888, peer.buffers[ai].?.format);
+    try equal(wl.Shm.Format.xrgb8888, peer.buffers[bi].?.format);
+    try equal(@as(usize, 2), peer.pools[backing_index].?.buffer_refs);
+    try equal(@as(usize, 1024), peer.buffers[bi].?.offset);
+
+    try pool.resize(s, 8192);
+    try pump(&peer, conn);
+    const resized = try PoolWitness.get(&peer, pool.id);
+    try equal(before.fd, resized.fd);
+    try expect(before.address != resized.address);
+    try equal(backing_index, peer.buffers[ai].?.backing);
+    try equal(backing_index, peer.buffers[bi].?.backing);
+    // Fixture-only readback of the exact bytes written by the independent
+    // local backing creator, never a product mapping access/render.
+    try testing.expectEqualSlices(u8, &marker_a, peer.pools[backing_index].?.memory[0..4]);
+    try testing.expectEqualSlices(u8, &marker_b, peer.pools[backing_index].?.memory[1024..1028]);
+    try pool.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(?usize, null), peer.poolSize(pool.id));
+    try expect(peer.pools[backing_index].?.id == null);
+    try resized.live();
+
+    var fresh_fd = try backing(4096);
+    defer if (fresh_fd >= 0) {
+        _ = linux.close(fresh_fd);
+    };
+    const replacement = try shm.createPool(s, .{ .move = &fresh_fd }, 4096);
+    try equal(pool.id, replacement.id);
+    try expect(pool.stamp != replacement.stamp);
+    try pump(&peer, conn);
+    const fresh = try PoolWitness.get(&peer, replacement.id);
+    try expect(fresh.fd != resized.fd);
+    try a.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), peer.pools[backing_index].?.buffer_refs);
+    try resized.live();
+    const replacement_buffer = try replacement.createBuffer(s, 0, 16, 16, 64, .xrgb8888);
+    try equal(a.id, replacement_buffer.id);
+    try expect(a.stamp != replacement_buffer.stamp);
+    try pump(&peer, conn);
+    try expect(peer.buffers[try bufferIndex(&peer, replacement_buffer.id)].?.backing != backing_index);
+    try b.destroy(s);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.pools[backing_index] == null);
+    try resized.retired();
+    try fresh.live();
+    try pump(&peer, conn);
+
+    try replacement.destroy(s);
+    try pump(&peer, conn);
+    try fresh.live();
+    // Buffer-owned backing survives its wire pool and is dropped on EOF.
+    owner.?.deinit();
+    owner = null;
+    try testing.expectError(error.ConnectionClosed, peer.turn());
+    try fresh.retired();
+}
+
+const InvalidBuffer = enum { format, extent, stride, offset, dimensions };
+fn invalidBuffer(kind: InvalidBuffer) !void {
     var fds = try pair();
     var peer = try server.Peer.adoptShmPools(&fds[1]);
     defer peer.close();
@@ -538,13 +645,94 @@ test "private pool role refuses buffer creation and retires its backing" {
     try pump(&peer, conn);
     const witness = try PoolWitness.get(&peer, pool.id);
     try witness.live();
-    _ = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
+    const buffer = try pool.createBuffer(conn.requests(), if (kind == .offset) -1 else if (kind == .extent) 4080 else 0, if (kind == .dimensions) 0 else 8, 8, if (kind == .stride) 31 else 32, if (kind == .format) @fromBackingInt(2) else .argb8888);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
+    try testing.expectError(error.MissingBuffer, bufferIndex(&peer, buffer.id));
     try peer.turn();
     try witness.retired();
     _ = try conn.readSome();
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(pool.id, conn.protocolError().?.object);
+    try equal(@as(u32, if (kind == .format) 0 else 1), conn.protocolError().?.code);
+}
+test "unsupported format refuses before buffer birth" {
+    try invalidBuffer(.format);
+}
+test "invalid buffer extent refuses before buffer birth" {
+    try invalidBuffer(.extent);
+}
+test "short stride refuses before buffer birth" {
+    try invalidBuffer(.stride);
+}
+test "negative offset refuses before buffer birth" {
+    try invalidBuffer(.offset);
+}
+test "zero geometry refuses before buffer birth" {
+    try invalidBuffer(.dimensions);
+}
+
+test "actual bounded buffer count refuses excess and retires one shared backing" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const shm = try shmBind(&peer, conn);
+    var fd = try backing(4096);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 4096);
+    var buffers: [server.buffer_limit]wl.Buffer = undefined;
+    for (&buffers) |*buffer| buffer.* = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
+    try pump(&peer, conn);
+    const witness = try PoolWitness.get(&peer, pool.id);
+    const index = peer.buffers[try bufferIndex(&peer, buffers[0].id)].?.backing;
+    try equal(server.buffer_limit, peer.pools[index].?.buffer_refs);
+    const refused = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.terminal);
+    try testing.expectError(error.MissingBuffer, bufferIndex(&peer, refused.id));
+    try peer.turn();
+    try witness.retired();
+    _ = try conn.readSome();
+    try testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try equal(@as(u32, 2), conn.protocolError().?.code);
+}
+
+test "detached buffer-owned backings still consume the exact backing limit" {
+    var fds = try pair();
+    var peer = try server.Peer.adoptShmPools(&fds[1]);
+    defer peer.close();
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const shm = try shmBind(&peer, conn);
+    const original = try backing(4096);
+    defer _ = linux.close(original);
+    var witnesses: [server.pool_limit]PoolWitness = undefined;
+    for (&witnesses) |*witness| {
+        const pool = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
+        _ = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
+        try pump(&peer, conn);
+        witness.* = try PoolWitness.get(&peer, pool.id);
+        try pool.destroy(conn.requests());
+        try pump(&peer, conn);
+        try equal(@as(?usize, null), peer.poolSize(pool.id));
+        try witness.live();
+    }
+    const refused = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
+    try conn.flush();
+    try peer.turn();
+    try expect(peer.terminal);
+    try equal(@as(?usize, null), peer.poolSize(refused.id));
+    try peer.turn();
+    for (witnesses) |witness| try witness.retired();
+    _ = try conn.readSome();
+    try testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try equal(@as(u32, 2), conn.protocolError().?.code);
 }

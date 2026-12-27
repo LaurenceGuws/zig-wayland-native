@@ -58,19 +58,26 @@ ordered callback completion and delete_id, protocol refusal and disconnect.
 Both the native typed client and independent system libwayland-client
 exercise ordered registry retirement and actual ID reuse.
 
-The explicit private pool qualification entry `Peer.adoptShmPools` also
-advertises `wl_shm` version 1 **only for pool tests**. It takes ownership of
-SCM_RIGHTS descriptors in request order (independent of recvmsg boundaries),
-validates regular read/write-mappable backing and extent, and retains an
-actual mapping and descriptor until the exact pool destructor, terminal
-protocol refusal or disconnect. Growth remaps against the checked backing
-extent; this role never accesses mapped bytes. Per peer: at most 28 queued
-descriptors, eight live pools and 16 MiB per pool. Malformed requests,
-truncation and surplus descriptors on refusal/disconnect are cleaned up.
-The default peer still rejects unexpected descriptors. No FD-bearing event
-transport, pixel formats or `wl_buffer` creation are supported; buffer
-creation is expressly refused in the private pool-only role, not advertised
-as general SHM compositor support.
+The explicit private SHM qualification entry `Peer.adoptShmPools` also
+advertises `wl_shm` version 1 with exactly ARGB8888 and XRGB8888 formats.
+It takes ownership of SCM_RIGHTS descriptors in request order (independent
+of recvmsg boundaries), validates regular read/write-mappable backing and
+extent, and supports `wl_shm_pool` creation, growth, buffer creation and
+destruction, and `wl_buffer.destroy`. Buffer geometry and the full
+offset + stride × height extent are checked before object admission; the
+stride must cover the pixel width. A buffer holds an independent reference
+to the exact backing slot, so destroying a pool resource or reusing its
+numeric ID does not retire that backing. Growth remaps the same FD without
+changing earlier buffer offsets; this role never accesses mapped bytes.
+The final pool/buffer reference retires the actual map and descriptor, as
+does terminal protocol refusal or disconnect.
+
+Per peer: at most 28 queued descriptors, eight retained backing slots (even
+after the pool resource is destroyed), 16 MiB per backing and 64 buffers.
+Malformed requests, truncation and surplus descriptors on refusal/disconnect
+are cleaned up. The default peer still rejects unexpected descriptors. No
+FD-bearing event transport, other pixel formats, surface attachment, rendering
+or buffer-release events are provided.
 
 No application surfaces, seat, server-created IDs or rendering are provided.
 The turn is nonblocking, but no public reactor, scheduling/fairness contract,

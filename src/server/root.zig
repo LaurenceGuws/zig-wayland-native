@@ -14,13 +14,16 @@ const Id = protocol.ObjectId;
 pub const object_limit = 256;
 const global_name = 1;
 const shm_name = 2;
-const Object = enum { vacant, display, registry, fixes, shm, pool, retiring };
+const Object = enum { vacant, display, registry, fixes, shm, pool, buffer, retiring };
 
-/// Private experimental pool admission, not a renderer or buffer authority.
+/// Private SHM backing admission, not a renderer. Slots retain independent
+/// wire-pool and buffer references until their final owning resource retires.
 pub const pool_limit = 8;
 pub const pool_max_bytes = 16 * 1024 * 1024;
+pub const buffer_limit = 64;
 const Pool = struct {
-    id: Id,
+    id: ?Id,
+    buffer_refs: usize = 0,
     fd: Fd,
     memory: []align(std.heap.page_size_min) u8,
 
@@ -41,6 +44,16 @@ const Pool = struct {
     }
 };
 
+const Buffer = struct {
+    id: Id,
+    backing: usize,
+    offset: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: wl.Shm.Format,
+};
+
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
 pub const Peer = struct {
@@ -52,6 +65,7 @@ pub const Peer = struct {
     incoming_fd_count: usize = 0,
     shm_pools: bool = false,
     pools: [pool_limit]?Pool = @splat(null),
+    buffers: [buffer_limit]?Buffer = @splat(null),
     outgoing: [wire.max_message_size * 2]u8 = undefined,
     outgoing_len: usize = 0,
     outgoing_head: usize = 0,
@@ -67,7 +81,7 @@ pub const Peer = struct {
         return peer;
     }
 
-    /// Explicit private pool-only experiment: wl_shm is otherwise absent.
+    /// Explicit private SHM lifetime experiment: wl_shm is otherwise absent.
     pub fn adoptShmPools(source: *Fd) !Peer {
         var peer = try adopt(source);
         peer.shm_pools = true;
@@ -225,9 +239,67 @@ pub const Peer = struct {
         return true;
     }
 
-    fn findPool(peer: *Peer, id: Id) ?*?Pool {
-        for (&peer.pools) |*slot| if (slot.* != null and slot.*.?.id == id) return slot;
+    fn findPool(peer: *const Peer, id: Id) ?usize {
+        for (peer.pools, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
         return null;
+    }
+
+    fn findBuffer(peer: *const Peer, id: Id) ?usize {
+        for (peer.buffers, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+        return null;
+    }
+
+    fn releaseBacking(peer: *Peer, index: usize) void {
+        const slot = &peer.pools[index];
+        const pool = &slot.*.?;
+        if (pool.id == null and pool.buffer_refs == 0) {
+            pool.close();
+            slot.* = null;
+        }
+    }
+
+    fn destroyPool(peer: *Peer, id: Id) !void {
+        const index = peer.findPool(id).?;
+        peer.pools[index].?.id = null;
+        peer.releaseBacking(index);
+        try peer.retire(id);
+    }
+
+    fn destroyBuffer(peer: *Peer, id: Id) !void {
+        const slot = &peer.buffers[peer.findBuffer(id).?];
+        const backing = slot.*.?.backing;
+        slot.* = null;
+        const pool = &peer.pools[backing].?;
+        std.debug.assert(pool.buffer_refs > 0);
+        pool.buffer_refs -= 1;
+        peer.releaseBacking(backing);
+        try peer.retire(id);
+    }
+
+    fn createBuffer(peer: *Peer, id: Id, new_id: Id, offset: i32, width: i32, height: i32, stride: i32, format: u32) !void {
+        const pixel_format: wl.Shm.Format = @fromBackingInt(format);
+        if (pixel_format != .argb8888 and pixel_format != .xrgb8888)
+            return peer.refuse(id, 0, "unsupported SHM format");
+        if (offset < 0 or width <= 0 or height <= 0 or stride <= 0)
+            return peer.refuse(id, 1, "invalid SHM buffer geometry");
+        const w: usize = @intCast(width);
+        const h: usize = @intCast(height);
+        const row_stride: usize = @intCast(stride);
+        const start: usize = @intCast(offset);
+        const row = std.math.mul(usize, w, 4) catch return peer.refuse(id, 1, "invalid SHM row extent");
+        const extent = std.math.mul(usize, row_stride, h) catch return peer.refuse(id, 1, "invalid SHM buffer extent");
+        const end = std.math.add(usize, start, extent) catch return peer.refuse(id, 1, "invalid SHM buffer extent");
+        const backing = peer.findPool(id).?;
+        const pool = &peer.pools[backing].?;
+        if (row_stride < row or end > pool.memory.len)
+            return peer.refuse(id, 1, "SHM buffer exceeds backing");
+        const slot = for (&peer.buffers) |*slot| {
+            if (slot.* == null) break slot;
+        } else return peer.refuse(.display, 2, "buffer limit");
+        if (!try peer.validateNew(new_id)) return;
+        slot.* = .{ .id = new_id, .backing = backing, .offset = start, .width = w, .height = h, .stride = row_stride, .format = pixel_format };
+        pool.buffer_refs += 1;
+        peer.objects[@backingInt(new_id)] = .buffer;
     }
 
     fn createPool(peer: *Peer, shm: Id, id: Id, size: i32) !void {
@@ -248,8 +320,7 @@ pub const Peer = struct {
     }
 
     fn resizePool(peer: *Peer, id: Id, size: i32) !void {
-        const slot = peer.findPool(id).?;
-        const pool = &slot.*.?;
+        const pool = &peer.pools[peer.findPool(id).?].?;
         if (size <= 0 or size > pool_max_bytes or size <= pool.memory.len) return peer.refuse(id, 1, "invalid pool resize");
         const memory = Pool.map(pool.fd, @intCast(size)) catch return peer.refuse(id, 1, "invalid pool backing size");
         _ = linux.munmap(pool.memory.ptr, pool.memory.len);
@@ -282,6 +353,7 @@ pub const Peer = struct {
                 .fixes => &wl.Fixes.interface,
                 .shm => &wl.Shm.interface,
                 .pool => &wl.ShmPool.interface,
+                .buffer => &wl.Buffer.interface,
                 else => return peer.refuse(.display, 0, "unknown object"),
             };
             if (h.opcode >= iface.requests.len or iface.requests[h.opcode].since > 1)
@@ -321,9 +393,11 @@ pub const Peer = struct {
                     if (args[0].uint == global_name and std.mem.eql(u8, name, wl.Fixes.interface.name)) {
                         _ = try peer.admit(args[3].new_id, .fixes);
                     } else if (peer.shm_pools and args[0].uint == shm_name and std.mem.eql(u8, name, wl.Shm.interface.name)) {
-                        // Only pool ownership is implemented in this opt-in
-                        // private role; do not advertise pixel format support.
-                        _ = try peer.admit(args[3].new_id, .shm);
+                        const id = args[3].new_id;
+                        if (try peer.admit(id, .shm)) {
+                            try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
+                            try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
+                        }
                     } else return peer.refuse(h.object, 0, "unknown global or version");
                 },
                 .fixes => switch (h.opcode) {
@@ -337,16 +411,12 @@ pub const Peer = struct {
                 },
                 .shm => try peer.createPool(h.object, args[0].new_id, args[2].int),
                 .pool => switch (h.opcode) {
-                    0 => return peer.refuse(h.object, 0, "buffer creation unsupported in pool-only role"),
-                    1 => {
-                        const slot = peer.findPool(h.object).?;
-                        slot.*.?.close();
-                        slot.* = null;
-                        try peer.retire(h.object);
-                    },
+                    0 => try peer.createBuffer(h.object, args[0].new_id, args[1].int, args[2].int, args[3].int, args[4].int, args[5].uint),
+                    1 => try peer.destroyPool(h.object),
                     2 => try peer.resizePool(h.object, args[0].int),
                     else => unreachable,
                 },
+                .buffer => try peer.destroyBuffer(h.object),
                 else => unreachable,
             }
             peer.incoming_len -= h.size;
