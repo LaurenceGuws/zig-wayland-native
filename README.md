@@ -55,13 +55,24 @@ metadata, not the client's connection or object lifecycle.
 Supported in this prototype: display sync and registry creation, discovery
 and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,
 ordered callback completion and delete_id, protocol refusal and disconnect.
-The current native client does not mark a registry as retired when
-`wl_fixes.destroy_registry` targets it; the independent system client test
-covers that operation without pretending native client support.
+Both the native typed client and independent system libwayland-client
+exercise ordered registry retirement and actual ID reuse.
 
-No application globals, surfaces, seat, buffer, server-created IDs, FD-bearing
-requests or rendering are provided. Unexpected descriptors are closed and
-the peer refused; accepted FD transport and ownership are not implemented.
+The explicit private pool qualification entry `Peer.adoptShmPools` also
+advertises `wl_shm` version 1 **only for pool tests**. It takes ownership of
+SCM_RIGHTS descriptors in request order (independent of recvmsg boundaries),
+validates regular read/write-mappable backing and extent, and retains an
+actual mapping and descriptor until the exact pool destructor, terminal
+protocol refusal or disconnect. Growth remaps against the checked backing
+extent; this role never accesses mapped bytes. Per peer: at most 28 queued
+descriptors, eight live pools and 16 MiB per pool. Malformed requests,
+truncation and surplus descriptors on refusal/disconnect are cleaned up.
+The default peer still rejects unexpected descriptors. No FD-bearing event
+transport, pixel formats or `wl_buffer` creation are supported; buffer
+creation is expressly refused in the private pool-only role, not advertised
+as general SHM compositor support.
+
+No application surfaces, seat, server-created IDs or rendering are provided.
 The turn is nonblocking, but no public reactor, scheduling/fairness contract,
 event routing, production resource policy or compatibility promise is made.
 This is a private local protocol qualification, not a production server API.

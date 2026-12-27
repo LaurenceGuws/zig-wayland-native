@@ -13,7 +13,33 @@ const Id = protocol.ObjectId;
 /// A fixed per-connection bound; no sparse attacker-controlled allocation.
 pub const object_limit = 256;
 const global_name = 1;
-const Object = enum { vacant, display, registry, fixes, retiring };
+const shm_name = 2;
+const Object = enum { vacant, display, registry, fixes, shm, pool, retiring };
+
+/// Private experimental pool admission, not a renderer or buffer authority.
+pub const pool_limit = 8;
+pub const pool_max_bytes = 16 * 1024 * 1024;
+const Pool = struct {
+    id: Id,
+    fd: Fd,
+    memory: []align(std.heap.page_size_min) u8,
+
+    fn map(fd: Fd, size: usize) ![]align(std.heap.page_size_min) u8 {
+        var stat: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &stat)) != .SUCCESS or
+            !stat.mask.TYPE or !stat.mask.SIZE or stat.mode & linux.S.IFMT != linux.S.IFREG or stat.size < size)
+            return error.InvalidBacking;
+        const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.InvalidBacking;
+        // No mapped byte is read or written by this private pool owner.
+        return @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
+    }
+
+    fn close(pool: *const Pool) void {
+        _ = linux.munmap(pool.memory.ptr, pool.memory.len);
+        _ = linux.close(pool.fd);
+    }
+};
 
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
@@ -22,6 +48,10 @@ pub const Peer = struct {
     objects: [object_limit]Object = @splat(.vacant),
     incoming: [wire.max_message_size]u8 = undefined,
     incoming_len: usize = 0,
+    incoming_fds: [wire.max_fds_out]Fd = undefined,
+    incoming_fd_count: usize = 0,
+    shm_pools: bool = false,
+    pools: [pool_limit]?Pool = @splat(null),
     outgoing: [wire.max_message_size * 2]u8 = undefined,
     outgoing_len: usize = 0,
     outgoing_head: usize = 0,
@@ -37,7 +67,21 @@ pub const Peer = struct {
         return peer;
     }
 
+    /// Explicit private pool-only experiment: wl_shm is otherwise absent.
+    pub fn adoptShmPools(source: *Fd) !Peer {
+        var peer = try adopt(source);
+        peer.shm_pools = true;
+        return peer;
+    }
+
+    fn discardFds(peer: *Peer) void {
+        for (peer.incoming_fds[0..peer.incoming_fd_count]) |fd| _ = linux.close(fd);
+        peer.incoming_fd_count = 0;
+    }
+
     pub fn close(peer: *Peer) void {
+        peer.discardFds();
+        for (peer.pools) |pool| if (pool) |value| value.close();
         if (peer.fd >= 0) _ = linux.close(peer.fd);
         peer.* = .{};
     }
@@ -114,10 +158,12 @@ pub const Peer = struct {
     fn refuse(peer: *Peer, id: Id, code: u32, message: [:0]const u8) !void {
         try peer.emit(.display, &core.display, core.display_event.@"error", &.{ .{ .object = id }, .{ .uint = code }, .{ .string = message } });
         peer.terminal = true;
+        peer.discardFds();
     }
 
-    /// No fd-bearing protocol is advertised yet. Every kernel-delivered
-    /// descriptor is nevertheless closed, including on ancillary truncation.
+    /// SCM_RIGHTS follows request order, not recvmsg boundaries. Queue
+    /// received descriptors separately from bytes until the schema consumes
+    /// them; every excess/truncated or refused descriptor is retired.
     fn receive(peer: *Peer) !void {
         var control: [std.mem.alignForward(usize, @sizeOf(linux.cmsghdr) + wire.max_fds_out * @sizeOf(Fd), @alignOf(linux.cmsghdr))]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var iov: [1]std.posix.iovec = .{.{ .base = peer.incoming[peer.incoming_len..].ptr, .len = peer.incoming.len - peer.incoming_len }};
@@ -129,7 +175,7 @@ pub const Peer = struct {
             else => return error.ConnectionClosed,
         }
         var offset: usize = 0;
-        var received_fds = false;
+        var refused_fds = false;
         while (offset + @sizeOf(linux.cmsghdr) <= msg.controllen) {
             const header: *align(1) const linux.cmsghdr = @ptrCast(control[offset..].ptr);
             if (header.len < @sizeOf(linux.cmsghdr) or header.len > msg.controllen - offset) break;
@@ -138,13 +184,18 @@ pub const Peer = struct {
                 var n: usize = 0;
                 while (n + @sizeOf(Fd) <= data.len) : (n += @sizeOf(Fd)) {
                     const fd = std.mem.readInt(Fd, data[n..][0..@sizeOf(Fd)], @import("builtin").cpu.arch.endian());
-                    _ = linux.close(fd);
-                    received_fds = true;
+                    if (!peer.shm_pools or peer.incoming_fd_count == peer.incoming_fds.len) {
+                        _ = linux.close(fd);
+                        refused_fds = true;
+                    } else {
+                        peer.incoming_fds[peer.incoming_fd_count] = fd;
+                        peer.incoming_fd_count += 1;
+                    }
                 }
             }
             offset += std.mem.alignForward(usize, header.len, @alignOf(linux.cmsghdr));
         }
-        if (received_fds or msg.flags & linux.MSG.CTRUNC != 0) return peer.refuse(.display, 1, "descriptors unsupported");
+        if (refused_fds or msg.flags & linux.MSG.CTRUNC != 0) return peer.refuse(.display, 1, "descriptor admission refused");
         if (rc == 0) return error.ConnectionClosed;
         peer.incoming_len += rc;
     }
@@ -155,7 +206,7 @@ pub const Peer = struct {
         return peer.objects[index];
     }
 
-    fn admit(peer: *Peer, id: Id, kind: Object) !bool {
+    fn validateNew(peer: *Peer, id: Id) !bool {
         const index = @backingInt(id);
         if (index <= 1 or id.isServer() or peer.object(id) != .vacant) {
             try peer.refuse(.display, 0, "invalid new object");
@@ -165,8 +216,50 @@ pub const Peer = struct {
             try peer.refuse(.display, 2, "object limit");
             return false;
         }
-        peer.objects[index] = kind;
         return true;
+    }
+
+    fn admit(peer: *Peer, id: Id, kind: Object) !bool {
+        if (!try peer.validateNew(id)) return false;
+        peer.objects[@backingInt(id)] = kind;
+        return true;
+    }
+
+    fn findPool(peer: *Peer, id: Id) ?*?Pool {
+        for (&peer.pools) |*slot| if (slot.* != null and slot.*.?.id == id) return slot;
+        return null;
+    }
+
+    fn createPool(peer: *Peer, shm: Id, id: Id, size: i32) !void {
+        if (size <= 0 or size > pool_max_bytes) return peer.refuse(shm, 1, "invalid pool size");
+        const slot = for (&peer.pools) |*slot| {
+            if (slot.* == null) break slot;
+        } else return peer.refuse(.display, 2, "pool limit");
+        if (!try peer.validateNew(id)) return;
+        // No resource or FD transfer before exact request admission checks.
+        const fd = peer.incoming_fds[0];
+        const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
+        slot.* = .{ .id = id, .fd = fd, .memory = memory };
+        peer.objects[@backingInt(id)] = .pool;
+        // Ownership passes from the FIFO to this exact pool once, only after
+        // the mapping and object admission both succeeded.
+        peer.incoming_fd_count -= 1;
+        std.mem.copyForwards(Fd, peer.incoming_fds[0..peer.incoming_fd_count], peer.incoming_fds[1..][0..peer.incoming_fd_count]);
+    }
+
+    fn resizePool(peer: *Peer, id: Id, size: i32) !void {
+        const slot = peer.findPool(id).?;
+        const pool = &slot.*.?;
+        if (size <= 0 or size > pool_max_bytes or size <= pool.memory.len) return peer.refuse(id, 1, "invalid pool resize");
+        const memory = Pool.map(pool.fd, @intCast(size)) catch return peer.refuse(id, 1, "invalid pool backing size");
+        _ = linux.munmap(pool.memory.ptr, pool.memory.len);
+        pool.memory = memory;
+    }
+
+    /// Observation exposes only extent, no mapping or FD ownership.
+    pub fn poolSize(peer: *const Peer, id: Id) ?usize {
+        for (peer.pools) |slot| if (slot != null and slot.?.id == id) return slot.?.memory.len;
+        return null;
     }
 
     fn retire(peer: *Peer, id: Id) !void {
@@ -187,13 +280,20 @@ pub const Peer = struct {
                 .display => &core.display,
                 .registry => &core.registry,
                 .fixes => &wl.Fixes.interface,
+                .shm => &wl.Shm.interface,
+                .pool => &wl.ShmPool.interface,
                 else => return peer.refuse(.display, 0, "unknown object"),
             };
             if (h.opcode >= iface.requests.len or iface.requests[h.opcode].since > 1)
                 return peer.refuse(h.object, 1, "unsupported request");
             const spec = iface.requests[h.opcode];
+            const fd_count = spec.fdCount();
+            if (peer.incoming_fd_count < fd_count) {
+                if (peer.incoming_len == peer.incoming.len) return peer.refuse(h.object, 1, "missing descriptor");
+                return;
+            }
             var args: [wire.max_args]protocol.Arg = undefined;
-            wire.decodeArgs(peer.incoming[wire.header_size..h.size], spec.args, &.{}, args[0..spec.args.len]) catch
+            wire.decodeArgs(peer.incoming[wire.header_size..h.size], spec.args, peer.incoming_fds[0..fd_count], args[0..spec.args.len]) catch
                 return peer.refuse(h.object, 1, "invalid arguments");
             switch (kind) {
                 .display => switch (h.opcode) {
@@ -207,15 +307,24 @@ pub const Peer = struct {
                     },
                     core.display_request.get_registry => {
                         const id = args[0].new_id;
-                        if (try peer.admit(id, .registry))
+                        if (try peer.admit(id, .registry)) {
                             try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global_name }, .{ .string = wl.Fixes.interface.name }, .{ .uint = 1 } });
+                            if (peer.shm_pools)
+                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = shm_name }, .{ .string = wl.Shm.interface.name }, .{ .uint = 1 } });
+                        }
                     },
                     else => unreachable,
                 },
                 .registry => {
-                    if (args[0].uint != global_name or !std.mem.eql(u8, args[1].string.?, wl.Fixes.interface.name) or args[2].uint != 1)
-                        return peer.refuse(h.object, 0, "unknown global or version");
-                    _ = try peer.admit(args[3].new_id, .fixes);
+                    if (args[2].uint != 1) return peer.refuse(h.object, 0, "unknown global or version");
+                    const name = args[1].string.?;
+                    if (args[0].uint == global_name and std.mem.eql(u8, name, wl.Fixes.interface.name)) {
+                        _ = try peer.admit(args[3].new_id, .fixes);
+                    } else if (peer.shm_pools and args[0].uint == shm_name and std.mem.eql(u8, name, wl.Shm.interface.name)) {
+                        // Only pool ownership is implemented in this opt-in
+                        // private role; do not advertise pixel format support.
+                        _ = try peer.admit(args[3].new_id, .shm);
+                    } else return peer.refuse(h.object, 0, "unknown global or version");
                 },
                 .fixes => switch (h.opcode) {
                     0 => try peer.retire(h.object),
@@ -224,6 +333,18 @@ pub const Peer = struct {
                         if (peer.object(id) != .registry) return peer.refuse(h.object, 0, "unknown registry");
                         try peer.retire(id);
                     },
+                    else => unreachable,
+                },
+                .shm => try peer.createPool(h.object, args[0].new_id, args[2].int),
+                .pool => switch (h.opcode) {
+                    0 => return peer.refuse(h.object, 0, "buffer creation unsupported in pool-only role"),
+                    1 => {
+                        const slot = peer.findPool(h.object).?;
+                        slot.*.?.close();
+                        slot.* = null;
+                        try peer.retire(h.object);
+                    },
+                    2 => try peer.resizePool(h.object, args[0].int),
                     else => unreachable,
                 },
                 else => unreachable,
