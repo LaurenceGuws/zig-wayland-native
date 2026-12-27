@@ -3,7 +3,7 @@
 //! No global table, locking, allocation or private-library FD introspection.
 const std = @import("std");
 const linux = std.os.linux;
-const socket = @import("socket.zig");
+const socket = @import("socket");
 const Fd = linux.fd_t;
 
 pub const OwnerError = error{

@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const protocol = @import("protocol");
 const Fd = protocol.Fd;
-const socket = @import("socket.zig");
+const socket = @import("socket");
 const wait = @import("wait.zig");
 
 comptime {

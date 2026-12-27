@@ -19,16 +19,17 @@ its own revision.
 
 ## Modules
 
-The package is named `wayland` and exports three modules: `scanner`, which
-the build runs; `protocol`, which needs nothing but the standard library; and
-`client`, which builds on `protocol`. A fourth, `present`, is built against
-the consumer's own bindings.
+The package is named `wayland` and exports `scanner`, which the build runs;
+`protocol`, which needs nothing but the standard library; `client`, which
+builds on `protocol`; and an experimental `server`. The `present` module
+is built against the consumer's own bindings.
 
 | Module | Depends on | What it does |
 | --- | --- | --- |
 | `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
 | `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
 | `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
+| `server` | `protocol` and generated core metadata | Experimental private connected-peer display and registry role. Linux only |
 | `present` | `client` and the consumer's bindings | Buffers — in shared memory, or dma-bufs from a GPU allocator — that are never handed out while the compositor holds them; a presenter that puts them on a `wl_surface` at the pace of its frame callbacks, with explicit sync if asked; and linux-dmabuf feedback. Linux only |
 
 The bindings the scanner generates are one more module, built in the
@@ -39,6 +40,36 @@ bitfield, a `packed struct(u32)` of flags; an `Event` union with a `decode`;
 and a method per request, which queues it through the connection's `protocol.Requests` borrow. A request
 that creates an object returns it, typed, and `wl_registry.bind` takes the
 type to bind as a parameter.
+
+## Experimental server
+
+The `server` module is a separate Linux-only role, **not a compositor**.
+It takes exclusive ownership of a connected Unix stream explicitly supplied
+by its caller (`server.Peer.adopt`); it never creates or discovers a listening
+socket. Keep the peer in a stable owner slot, do not copy it or retain
+descriptor aliases, and close it when finished. Each peer has independent
+bounded object IDs (1 through 255), one 4 KiB incoming buffer and one 8 KiB
+outgoing buffer. The server reuses the protocol codec and generated interface
+metadata, not the client's connection or object lifecycle.
+
+Supported in this prototype: display sync and registry creation, discovery
+and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,
+ordered callback completion and delete_id, protocol refusal and disconnect.
+The current native client does not mark a registry as retired when
+`wl_fixes.destroy_registry` targets it; the independent system client test
+covers that operation without pretending native client support.
+
+No application globals, surfaces, seat, buffer, server-created IDs, FD-bearing
+requests or rendering are provided. Unexpected descriptors are closed and
+the peer refused; accepted FD transport and ownership are not implemented.
+The turn is nonblocking, but no public reactor, scheduling/fairness contract,
+event routing, production resource policy or compatibility promise is made.
+This is a private local protocol qualification, not a production server API.
+
+```console
+zig build test-server
+zig build test-server-system  # optional independent system libwayland-client
+```
 
 ## Usage
 

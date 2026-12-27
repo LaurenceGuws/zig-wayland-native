@@ -24,7 +24,7 @@ pub const Connection = connection.Connection;
 pub const Domain = connection.Domain;
 pub const Owner = connection.Owner;
 pub const wait = @import("wait.zig");
-pub const socket = @import("socket.zig");
+pub const socket = @import("socket");
 pub const claims = @import("domain.zig");
 pub const TestOwner = if (@import("builtin").is_test) @import("test_owner.zig") else struct {};
 

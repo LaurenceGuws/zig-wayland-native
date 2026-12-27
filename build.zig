@@ -154,11 +154,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const socket = b.createModule(.{
+        .root_source_file = b.path("src/socket.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol }},
+    });
     const client = b.addModule("client", .{
         .root_source_file = b.path("src/client/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "protocol", .module = protocol }},
+        .imports = &.{ .{ .name = "protocol", .module = protocol }, .{ .name = "socket", .module = socket } },
     });
 
     // The scanner as a command, which is what the build runs. Always built
@@ -203,10 +209,58 @@ pub fn build(b: *std.Build) void {
     const minimal_bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
     const present_minimal = presentModule(b, b.path("src/present/root.zig"), protocol, client, minimal_bindings);
 
+    const server = b.addModule("server", .{
+        .root_source_file = b.path("src/server/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "wayland-protocols", .module = minimal_bindings },
+            .{ .name = "socket", .module = socket },
+        },
+    });
+    const server_tests = b.addTest(.{
+        .use_llvm = true,
+        .use_lld = false,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/server.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = protocol },
+                .{ .name = "client", .module = client },
+                .{ .name = "server", .module = server },
+                .{ .name = "wayland-protocols", .module = minimal_bindings },
+            },
+        }),
+    });
+    const run_server_tests = b.addRunArtifact(server_tests);
+    b.step("test-server", "Run experimental private server tests").dependOn(&run_server_tests.step);
+    // Independent system reference is explicitly opt-in; no system Wayland
+    // library is needed for the server module or ordinary tests.
+    const system_client_abi = b.addTranslateC(.{
+        .root_source_file = b.path("tests/server-system.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    system_client_abi.linkSystemLibrary("wayland-client", .{});
+    const system_client = b.createModule(.{
+        .root_source_file = b.path("tests/server-system.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "server", .module = server }, .{ .name = "wayland_client_abi", .module = system_client_abi.createModule() } },
+    });
+    system_client.linkSystemLibrary("wayland-client", .{});
+    const system_server_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = system_client });
+    b.step("test-server-system", "Qualify the private server using independent system libwayland-client").dependOn(&b.addRunArtifact(system_server_tests).step);
+
     // -- tests ---------------------------------------------------------------
 
     const test_step = b.step("test", "Run tests");
     const check_step = b.step("check", "Compile everything without running it");
+    test_step.dependOn(&run_server_tests.step);
+    check_step.dependOn(&server_tests.step);
 
     for ([_]*std.Build.Module{ scanner, protocol, client, present, present_minimal }) |module| {
         const t = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = module });
