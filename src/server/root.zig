@@ -128,6 +128,9 @@ pub const CloseObserver = struct {
 
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
+/// One interface's exact child count within a synchronous introduction cohort.
+pub const Introduction = struct { interface: *const protocol.Interface, count: usize };
+
 const testing_build = @import("builtin").is_test;
 const AdmissionFault = struct { interface: *const protocol.Interface, remaining: usize };
 const NoMemoryObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void };
@@ -168,6 +171,13 @@ pub const Peer = struct {
         if (comptime !testing_build) @compileError("admission fault is test-only");
         std.debug.assert(nth != 0 and peer.test_admission_fault == null);
         peer.test_admission_fault = .{ .interface = interface, .remaining = nth };
+    }
+
+    /// Read only the exact live implementation context in a private test.
+    pub fn hasContextForTest(peer: *const Peer, handle: protocol.Handle) bool {
+        if (comptime !testing_build) @compileError("context observation is test-only");
+        const live = peer.liveResource(handle.id) orelse return false;
+        return live.resource.stamp == handle.stamp and live.implementation.context != null;
     }
 
     /// Observe the actual no-memory refusal before peer teardown; never
@@ -722,8 +732,24 @@ pub const Peer = struct {
     /// introductions and events. The caller owns payload validation and must
     /// publish the cohort without yielding or invoking unrelated producers.
     /// This reserves storage, not IDs, and publishes no event or occurrence.
-    pub fn reserveIntroductions(peer: *Peer, count: usize, outgoing_bytes: usize) !void {
+    pub fn reserveIntroductions(peer: *Peer, introductions: []const Introduction, outgoing_bytes: usize) !void {
         if (!peer.connected()) return error.ConnectionClosed;
+        var count: usize = 0;
+        for (introductions) |entry| {
+            count = std.math.add(usize, count, entry.count) catch return error.ServerObjectLimit;
+            if (comptime testing_build) {
+                if (peer.test_admission_fault) |*fault| {
+                    if (protocol.request.interfaceMatches(fault.interface, entry.interface)) {
+                        if (fault.remaining <= entry.count) {
+                            peer.test_admission_fault = null;
+                            return error.OutOfMemory;
+                        }
+                        // The actual synchronous cohort consumes the preflight count.
+                        fault.remaining -= entry.count;
+                    }
+                }
+            }
+        }
         var vacant: usize = 0;
         for (peer.server_resources.items) |slot| if (slot == .vacant) {
             vacant += 1;

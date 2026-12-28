@@ -1547,8 +1547,8 @@ test "server-created data offers publish densely and reuse only retired occurren
     const original_sequence = sequence.last_resource;
     const original_slots = peer.server_resources.items.len;
     const original_bytes = peer.outgoing.items.len;
-    try testing.expectError(error.ServerObjectLimit, peer.reserveIntroductions(peer.limits.server_objects + 1, 12));
-    try testing.expectError(error.OutputCapacity, peer.reserveIntroductions(2, 24));
+    try testing.expectError(error.ServerObjectLimit, peer.reserveIntroductions(&.{.{ .interface = &wl.DataOffer.interface, .count = peer.limits.server_objects + 1 }}, 12));
+    try testing.expectError(error.OutputCapacity, peer.reserveIntroductions(&.{.{ .interface = &wl.DataOffer.interface, .count = 2 }}, 24));
     try equal(original_sequence, sequence.last_resource);
     try equal(original_slots, peer.server_resources.items.len);
     try equal(original_bytes, peer.outgoing.items.len);
@@ -1560,11 +1560,15 @@ test "server-created data offers publish densely and reuse only retired occurren
     try peer.registerGlobal(server.Global.init(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
     try expect(peer.globalAvailable(23));
     try pump(&peer, conn);
-    try peer.reserveIntroductions(2, 128);
+    peer.failAdmissionForTest(&wl.DataOffer.interface, 2);
+    try testing.expectError(error.OutOfMemory, peer.reserveIntroductions(&.{.{ .interface = &wl.DataOffer.interface, .count = 2 }}, 128));
+    try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
+    try peer.reserveIntroductions(&.{.{ .interface = &wl.DataOffer.interface, .count = 2 }}, 128);
     try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
     const first = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });
     try equal(@as(protocol.ObjectId, @fromBackingInt(protocol.ObjectId.server_start)), first.id);
     try equal(@as(u32, 3), peer.resource(first.id).?.version);
+    try expect(peer.hasContextForTest(protocol.handle(first)));
     try testing.expectError(error.NotDestructor, peer.retireResource(first.id, first.stamp));
     try first.sendOffer(&peer, "text/plain");
     try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, first);
