@@ -430,7 +430,7 @@ test "independent system client exercises caller-owned compositor and region han
         fn compositor(peer: *server.Peer, _: Id, t: *@This(), request: wl.Compositor.Request) !void {
             switch (request) {
                 .create_region => |create| {
-                    try expect(try peer.admitResource(create.id, wl.Region, 1, t, region));
+                    try expect(try peer.admitResource(create.id, wl.Region, 1, t, .{ .request = region }));
                     t.stamp = peer.resource(create.id).?.stamp;
                     t.regions += 1;
                 },
@@ -461,7 +461,7 @@ test "independent system client exercises caller-owned compositor and region han
     var peer = try server.Peer.adopt(&fds[1]);
     defer peer.close();
     var external: External = .{};
-    try peer.registerGlobal(9, wl.Compositor, 1, &external, External.compositor, null);
+    try peer.registerGlobal(9, wl.Compositor, 1, &external, .{ .request = External.compositor });
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};
@@ -497,7 +497,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
         fn seat(peer: *server.Peer, object: Id, t: *@This(), request: wl.Seat.Request) !void {
             switch (request) {
                 .get_keyboard => |keyboard| {
-                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, peer.resource(object).?.version, t, keyboardRequest));
+                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, peer.resource(object).?.version, t, .{ .request = keyboardRequest }));
                     const stamp = peer.resource(keyboard.id).?.stamp;
                     try peer.sendEvent(keyboard.id, stamp, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = .{ .duplicate = t.fd } }, .{ .uint = 6 } });
                 },
@@ -538,7 +538,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
     defer _ = linux.close(fd);
     try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
     var external: External = .{ .fd = fd };
-    try peer.registerGlobal(13, wl.Seat, 7, &external, External.seat, External.bound);
+    try peer.registerGlobal(13, wl.Seat, 7, &external, .{ .request = External.seat, .bound = External.bound });
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};

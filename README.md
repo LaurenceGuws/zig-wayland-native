@@ -66,17 +66,22 @@ has been sent. All supported requests use the generated typed decoder.
 
 Callers may register bounded static globals on an adopted peer before its first
 registry is exposed. The actual interface, advertised version, typed request
-handler and optional bind callback form the registration; a bind installs the
-negotiated resource before invoking the callback. A context is a caller-owned
-stable pointer borrowed for the peer lifetime, absent for handlers that do
-not need one. Child resources use `admitResource`; checked events and
+handler and optional bind/cleanup callbacks form the registration; a bind
+installs the negotiated resource before invoking the named `.bound` callback.
+A context is a caller-owned stable pointer borrowed for the peer lifetime,
+absent for handlers that do not need one. Child resources use
+`admitResource` with the named `.request` and optional `.destroy` callbacks.
+Cleanup receives the exact retired occurrence and reason after it has become
+unavailable, once on explicit retirement or disconnect. A close requested
+inside a handler is deferred until its borrowed message is returned.
+Checked events and
 explicit retirement use `sendEvent` and `retireResource` with the exact occurrence
 stamp. Object event arguments refer to exact live stamps. Event descriptors
 use the shared duplicate/move transaction, committed only after capacity and
 argument admission. The client and server use the same nonblocking SCM_RIGHTS
 send operation: a positive send retires the descriptor prefix, an interrupted
-or blocked send transfers nothing. Context destruction on disconnect, dynamic
-global removal and server-created IDs remain to be implemented. Native XDG ping/pong and an
+or blocked send transfers nothing. Dynamic global removal and server-created
+IDs remain to be implemented. Native XDG ping/pong and an
 independent libwayland-client compositor/region actor exercise the same
 registration and dispatch path outside the built-in private fixture roles.
 

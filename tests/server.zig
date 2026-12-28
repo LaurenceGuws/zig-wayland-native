@@ -1058,6 +1058,9 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
         stamp: u64 = 0,
         ping: u32 = 0,
         pongs: usize = 0,
+        retired: usize = 0,
+        disconnected: usize = 0,
+        cleanup_invalid: bool = false,
 
         fn registry(t: *@This(), _: *Connection, _: wl.Registry, event: wl.Registry.Event) !void {
             switch (event) {
@@ -1089,6 +1092,14 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
             }
         }
 
+        fn destroyed(peer: *server.Peer, id: protocol.ObjectId, value: server.Resource, t: *@This(), reason: server.DestroyReason) void {
+            if (peer.resource(id) != null or value.stamp != t.stamp) t.cleanup_invalid = true;
+            switch (reason) {
+                .retired => t.retired += 1,
+                .disconnected => t.disconnected += 1,
+            }
+        }
+
         fn onPing(t: *@This(), _: *Connection, _: xdg.WmBase, value: xdg.WmBase.Event) !void {
             t.ping = value.ping.serial;
         }
@@ -1098,11 +1109,12 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     var peer = try server.Peer.adopt(&fds[1]);
     defer peer.close();
     var trace: External = .{};
-    try testing.expectError(error.NoRequest, peer.admitResource(@fromBackingInt(5), xdg.WmBase, 1, &trace, External.request));
-    try peer.registerGlobal(9, xdg.WmBase, 3, &trace, External.request, External.bound);
-    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 3, &trace, External.request, External.bound));
+    try testing.expectError(error.NoRequest, peer.admitResource(@fromBackingInt(5), xdg.WmBase, 1, &trace, .{ .request = External.request }));
+    try peer.registerGlobal(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed });
+    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
-    defer owner.deinit();
+    var owner_live = true;
+    defer if (owner_live) owner.deinit();
     const conn = owner.conn;
     const s = conn.requests();
     const registry = try (wl.Display{ .id = .display, .stamp = s.display().stamp }).getRegistry(s);
@@ -1110,7 +1122,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try pump(&peer, conn);
     try equal(@as(u32, 9), trace.name);
     try equal(@as(u32, 3), trace.advertised);
-    try testing.expectError(error.RegistryStarted, peer.registerGlobal(10, xdg.WmBase, 1, &trace, External.request, External.bound));
+    try testing.expectError(error.RegistryStarted, peer.registerGlobal(10, xdg.WmBase, 1, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
     const first = try registry.bind(s, trace.name, xdg.WmBase, 2);
     try conn.setListener(first, &trace, External.onPing);
     try pump(&peer, conn);
@@ -1138,6 +1150,18 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try pump(&peer, conn);
     try equal(@as(usize, 2), trace.pongs);
     try expect(peer.resource(second.id) == null);
+    try equal(@as(usize, 2), trace.retired);
+    const third = try registry.bind(s, trace.name, xdg.WmBase, 1);
+    try conn.setListener(third, &trace, External.onPing);
+    try pump(&peer, conn);
+    try expect(peer.resource(third.id) != null);
+    owner.deinit();
+    owner_live = false;
+    try testing.expectError(error.ConnectionClosed, peer.turn());
+    try equal(@as(usize, 1), trace.disconnected);
+    try expect(!trace.cleanup_invalid);
+    peer.close();
+    try equal(@as(usize, 1), trace.disconnected);
 }
 
 test "caller-owned keyboard event transfers duplicate and move descriptors once" {
@@ -1159,7 +1183,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
             switch (request) {
                 .get_keyboard => |keyboard| {
                     const version = peer.resource(object).?.version;
-                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, version, t, keyboardRequest));
+                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, version, t, .{ .request = keyboardRequest }));
                     t.keyboard_stamp = peer.resource(keyboard.id).?.stamp;
                 },
                 .release => try peer.retireResource(object, peer.resource(object).?.stamp),
@@ -1200,7 +1224,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
     var peer = try server.Peer.adopt(&fds[1]);
     defer peer.close();
     var trace: External = .{};
-    try peer.registerGlobal(11, wl.Seat, 7, &trace, External.seat, External.bound);
+    try peer.registerGlobal(11, wl.Seat, 7, &trace, .{ .request = External.seat, .bound = External.bound });
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
@@ -1263,6 +1287,7 @@ test "caller-owned request handler can take only its current descriptor" {
         name: u32 = 0,
         requests: usize = 0,
         received: protocol.Fd = -1,
+        deferred_close: bool = false,
 
         fn registry(t: *@This(), _: *Connection, _: wl.Registry, value: wl.Registry.Event) !void {
             switch (value) {
@@ -1286,8 +1311,17 @@ test "caller-owned request handler can take only its current descriptor" {
                 try equal(create.fd, taken);
                 try testing.expectError(error.InvalidDescriptor, peer.takeFd(create.fd));
             }
+            if (t.requests == 2) {
+                // Closing from a handler must defer destroying its borrowed
+                // message and unclaimed FD until that handler returns.
+                peer.close();
+                try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(create.fd, linux.F.GETFD, 0)));
+                t.deferred_close = true;
+                t.requests += 1;
+                return;
+            }
             // Second request intentionally leaves the descriptor borrowed.
-            try expect(try peer.admitResource(create.id, wl.ShmPool, 1, t, pool));
+            try expect(try peer.admitResource(create.id, wl.ShmPool, 1, t, .{ .request = pool }));
             t.requests += 1;
         }
 
@@ -1303,7 +1337,7 @@ test "caller-owned request handler can take only its current descriptor" {
     defer peer.close();
     var trace: External = .{};
     try peer.permitRequestDescriptors();
-    try peer.registerGlobal(12, wl.Shm, 1, &trace, External.shmRequest, null);
+    try peer.registerGlobal(12, wl.Shm, 1, &trace, .{ .request = External.shmRequest });
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
@@ -1325,4 +1359,11 @@ test "caller-owned request handler can take only its current descriptor" {
         try pump(&peer, conn);
     }
     try equal(@as(usize, 2), trace.requests);
+    _ = try shm.createPool(s, .{ .duplicate = original }, 4096);
+    try conn.flush();
+    try peer.turn();
+    try expect(trace.deferred_close);
+    try equal(@as(i32, -1), peer.fd);
+    try equal(linux.E.BADF, linux.errno(linux.fcntl(trace.received, linux.F.GETFD, 0)));
+    try equal(@as(usize, 3), trace.requests);
 }

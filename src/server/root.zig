@@ -24,7 +24,9 @@ pub const Resource = struct {
 };
 const Handler = *const fn (*Peer, Id, u32, u16, []const u8, []const Fd, ?*anyopaque) anyerror!void;
 const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
-const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque };
+pub const DestroyReason = enum { retired, disconnected };
+const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
+const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque, destroy: ?Destroy };
 pub const global_limit = 16;
 const Global = struct {
     name: u32,
@@ -33,6 +35,7 @@ const Global = struct {
     handler: Handler,
     context: ?*anyopaque,
     bound: ?Bind,
+    destroy: ?Destroy,
 };
 const Slot = union(enum) { vacant, live: Live, retiring };
 
@@ -103,6 +106,8 @@ pub const Peer = struct {
     global_count: usize = 0,
     registry_started: bool = false,
     dispatching: bool = false,
+    closing: bool = false,
+    close_requested: bool = false,
     incoming: [wire.max_message_size]u8 = undefined,
     incoming_len: usize = 0,
     incoming_fds: [wire.max_fds_out]Fd = undefined,
@@ -124,8 +129,8 @@ pub const Peer = struct {
     pub fn adopt(source: *Fd) !Peer {
         try socket.validate(source.*);
         var peer: Peer = .{ .fd = source.* };
-        try peer.installResource(.display, wl.Display, 1, null, displayRequest);
-        try peer.registerGlobal(global_name, wl.Fixes, 1, null, fixesRequest, null);
+        try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
+        try peer.registerGlobal(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest });
         source.* = -1;
         return peer;
     }
@@ -135,8 +140,8 @@ pub const Peer = struct {
         var peer = try adopt(source);
         errdefer peer.close();
         peer.allow_request_fds = true;
-        try peer.registerGlobal(shm_name, wl.Shm, 1, null, shmRequest, shmBound);
-        try peer.registerGlobal(compositor_name, wl.Compositor, 1, null, compositorRequest, null);
+        try peer.registerGlobal(shm_name, wl.Shm, 1, null, .{ .request = shmRequest, .bound = shmBound });
+        try peer.registerGlobal(compositor_name, wl.Compositor, 1, null, .{ .request = compositorRequest });
         return peer;
     }
 
@@ -148,6 +153,23 @@ pub const Peer = struct {
     }
 
     pub fn close(peer: *Peer) void {
+        if (peer.closing) return;
+        if (peer.dispatching) {
+            peer.close_requested = true;
+            peer.terminal = true;
+            return;
+        }
+        peer.closing = true;
+        peer.terminal = true;
+        // Make each occurrence unavailable before its cleanup callback.
+        for (&peer.resources, 0..) |*slot, index| {
+            const live = switch (slot.*) {
+                .live => |value| value,
+                else => continue,
+            };
+            slot.* = .retiring;
+            if (live.destroy) |destroy| destroy(peer, @fromBackingInt(@as(u32, @intCast(index))), live.resource, live.context, .disconnected);
+        }
         peer.discardFds();
         for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
         for (peer.pools) |pool| if (pool) |value| value.close();
@@ -166,7 +188,7 @@ pub const Peer = struct {
     /// One nonblocking turn. Queue and flush ordered events before admitting
     /// further ingress; a short write retains the exact unsent suffix.
     pub fn turn(peer: *Peer) !void {
-        if (peer.dispatching) return error.Reentrant;
+        if (peer.dispatching or peer.closing) return error.Reentrant;
         if (peer.fd < 0) return error.ConnectionClosed;
         if (peer.writable()) {
             try peer.flush();
@@ -180,6 +202,10 @@ pub const Peer = struct {
             peer.close();
             return err;
         };
+        if (peer.close_requested) {
+            peer.close();
+            return;
+        }
         if (peer.writable() or peer.terminal) return;
         peer.receive() catch |err| {
             peer.close();
@@ -189,6 +215,7 @@ pub const Peer = struct {
             peer.close();
             return err;
         };
+        if (peer.close_requested) peer.close();
     }
 
     fn emit(peer: *Peer, id: Id, iface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg) !void {
@@ -324,7 +351,17 @@ pub const Peer = struct {
         }.bind;
     }
 
-    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque) !void {
+    fn destroyHandler(comptime Context: type, comptime callback: anytype) ?Destroy {
+        if (comptime @TypeOf(callback) == @TypeOf(null)) return null;
+        return struct {
+            fn destroy(p: *Peer, id: Id, value: Resource, raw: ?*anyopaque, reason: DestroyReason) void {
+                if (comptime Context == @TypeOf(null)) return callback(p, id, value, reason);
+                callback(p, id, value, @as(Context, @ptrCast(@alignCast(raw.?))), reason);
+            }
+        }.destroy;
+    }
+
+    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !void {
         const slot = &peer.resources[@backingInt(id)];
         std.debug.assert(slot.* == .vacant and version > 0 and version <= iface.version);
         peer.resource_stamp = std.math.add(u64, peer.resource_stamp, 1) catch return error.ResourceIdentityExhausted;
@@ -332,28 +369,30 @@ pub const Peer = struct {
             .resource = .{ .interface = iface, .version = version, .stamp = peer.resource_stamp },
             .handler = handler,
             .context = context,
+            .destroy = destroy,
         } };
     }
 
-    fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime handler: anytype) !void {
-        try peer.install(id, &T.interface, version, requestHandler(T, @TypeOf(context), handler), contextPointer(context));
+    fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
+        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
+        try peer.install(id, &T.interface, version, requestHandler(T, @TypeOf(context), callbacks.request), contextPointer(context), destroyHandler(@TypeOf(context), destroy));
     }
 
     /// Admit a client-created wire ID after the protocol role validates its
     /// request. A non-null context is an exclusively borrowed stable pointer.
-    pub fn admitResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime handler: anytype) !bool {
+    pub fn admitResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !bool {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (!peer.dispatching) return error.NoRequest;
         if (!try peer.validateNew(id)) return false;
         if (version == 0 or version > T.interface.version) return error.InvalidVersion;
-        try peer.installResource(id, T, version, context, handler);
+        try peer.installResource(id, T, version, context, callbacks);
         return true;
     }
 
     /// Register one static global before any registry is exposed. A bind
     /// installs its exact resource before invoking the optional bound callback.
     /// The supplied context remains borrowed for the live peer.
-    pub fn registerGlobal(peer: *Peer, name: u32, comptime T: type, version: u32, context: anytype, comptime handler: anytype, comptime bound: anytype) !void {
+    pub fn registerGlobal(peer: *Peer, name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching or peer.registry_started) return error.RegistryStarted;
         if (name == 0 or version == 0 or version > T.interface.version) return error.InvalidGlobal;
@@ -361,13 +400,16 @@ pub const Peer = struct {
             if (global.name == name) return error.InvalidGlobal;
         }
         if (peer.global_count == global_limit) return error.GlobalLimit;
+        const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
+        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
         peer.globals[peer.global_count] = .{
             .name = name,
             .interface = &T.interface,
             .version = version,
-            .handler = requestHandler(T, @TypeOf(context), handler),
+            .handler = requestHandler(T, @TypeOf(context), callbacks.request),
             .context = contextPointer(context),
             .bound = bindHandler(@TypeOf(context), bound),
+            .destroy = destroyHandler(@TypeOf(context), destroy),
         };
         peer.global_count += 1;
     }
@@ -537,7 +579,7 @@ pub const Peer = struct {
             if (slot.* == null) break slot;
         } else return peer.refuse(.display, 2, "surface limit");
         if (!try peer.validateNew(id)) return;
-        try peer.installResource(id, wl.Surface, 1, null, surfaceRequest);
+        try peer.installResource(id, wl.Surface, 1, null, .{ .request = surfaceRequest });
         slot.* = .{ .id = id };
     }
 
@@ -621,7 +663,7 @@ pub const Peer = struct {
             if (slot.* == null) break slot;
         } else return peer.refuse(.display, 2, "buffer limit");
         if (!try peer.validateNew(new_id)) return;
-        try peer.installResource(new_id, wl.Buffer, 1, null, bufferRequest);
+        try peer.installResource(new_id, wl.Buffer, 1, null, .{ .request = bufferRequest });
         slot.* = .{ .id = new_id, .backing = backing, .offset = start, .width = w, .height = h, .stride = row_stride, .format = pixel_format };
         pool.buffer_refs += 1;
     }
@@ -635,7 +677,7 @@ pub const Peer = struct {
         // No resource or FD transfer before exact request admission checks.
         const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
         errdefer _ = linux.munmap(memory.ptr, memory.len);
-        try peer.installResource(id, wl.ShmPool, 1, null, poolRequest);
+        try peer.installResource(id, wl.ShmPool, 1, null, .{ .request = poolRequest });
         // The request owns the borrowed descriptor until mapping and
         // resource admission succeed; transfer only the exact current FD.
         slot.* = .{ .id = id, .fd = try peer.takeFd(fd), .memory = memory };
@@ -656,9 +698,10 @@ pub const Peer = struct {
     }
 
     fn retire(peer: *Peer, id: Id) !void {
-        std.debug.assert(peer.resource(id) != null);
+        const live = peer.liveResource(id) orelse return error.InvalidResource;
         try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
         peer.resources[@backingInt(id)] = .retiring;
+        if (live.destroy) |destroy| destroy(peer, id, live.resource, live.context, .retired);
     }
 
     /// Consume one complete request at a time. Incomplete messages retain
@@ -701,7 +744,7 @@ pub const Peer = struct {
         switch (request) {
             .sync => |sync| {
                 const id = sync.callback;
-                if (try peer.admitResource(id, wl.Callback, 1, null, callbackRequest)) {
+                if (try peer.admitResource(id, wl.Callback, 1, null, .{ .request = callbackRequest })) {
                     peer.serial +%= 1;
                     try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
                     try peer.retire(id);
@@ -709,7 +752,7 @@ pub const Peer = struct {
             },
             .get_registry => |registry| {
                 const id = registry.registry;
-                if (try peer.admitResource(id, wl.Registry, 1, null, registryRequest)) {
+                if (try peer.admitResource(id, wl.Registry, 1, null, .{ .request = registryRequest })) {
                     peer.registry_started = true;
                     for (peer.globals[0..peer.global_count]) |global| {
                         try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
@@ -731,7 +774,7 @@ pub const Peer = struct {
         if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
         const id = bind.id.id;
         if (!try peer.validateNew(id)) return;
-        try peer.install(id, global.interface, bind.id.version, global.handler, global.context);
+        try peer.install(id, global.interface, bind.id.version, global.handler, global.context, global.destroy);
         if (global.bound) |bound| try bound(peer, id, bind.id.version, global.context);
     }
 
