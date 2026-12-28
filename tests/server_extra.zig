@@ -258,3 +258,31 @@ test "deferred transport failure fences authority before retiring caller-owned s
     peer.close();
     try std.testing.expectEqual(@as(usize, 1), observer.closes);
 }
+
+test "exact native admission fault observes real no-memory and disconnects only its peer" {
+    const Observation = struct {
+        called: bool = false,
+        fn notify(peer: *server.Peer, context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(peer.connected());
+            self.called = true;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    defer _ = linux.close(fds[0]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
+    defer peer.close();
+    var observation: Observation = .{};
+    peer.failAdmissionForTest(&wl.Registry.interface, 1);
+    peer.observeNoMemoryForTest(&observation, Observation.notify);
+    var request: [12]u8 = undefined;
+    protocol.wire.encode(&request, .display, 1, &.{.{ .new_id = @fromBackingInt(2) }});
+    try std.testing.expectEqual(@as(usize, request.len), linux.write(fds[0], &request, request.len));
+    try peer.turn();
+    try std.testing.expect(observation.called and !peer.connected() and peer.writable());
+    try std.testing.expect(peer.resource(@fromBackingInt(2)) == null);
+    try peer.flushOutgoing();
+    try std.testing.expectEqual(@as(i32, -1), peer.fd);
+}

@@ -128,6 +128,10 @@ pub const CloseObserver = struct {
 
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
+const testing_build = @import("builtin").is_test;
+const AdmissionFault = struct { interface: *const protocol.Interface, remaining: usize };
+const NoMemoryObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void };
+
 pub const Peer = struct {
     fd: Fd = -1,
     allocator: ?std.mem.Allocator = null,
@@ -155,6 +159,38 @@ pub const Peer = struct {
     outgoing_fds: [wire.max_fds_out]Fd = undefined,
     outgoing_fd_count: usize = 0,
     terminal: bool = false,
+    test_admission_fault: if (testing_build) ?AdmissionFault else void = if (testing_build) null else {},
+    test_no_memory_observer: if (testing_build) ?NoMemoryObserver else void = if (testing_build) null else {},
+
+    /// Private tests inject an exact occurrence failure at actual admission.
+    /// The product binary has neither the field nor a usable fault method.
+    pub fn failAdmissionForTest(peer: *Peer, interface: *const protocol.Interface, nth: usize) void {
+        if (comptime !testing_build) @compileError("admission fault is test-only");
+        std.debug.assert(nth != 0 and peer.test_admission_fault == null);
+        peer.test_admission_fault = .{ .interface = interface, .remaining = nth };
+    }
+
+    /// Observe the actual no-memory refusal before peer teardown; never
+    /// suppress the real protocol error, mutate authority, or continue dispatch.
+    pub fn observeNoMemoryForTest(peer: *Peer, context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void) void {
+        if (comptime !testing_build) @compileError("no-memory observation is test-only");
+        std.debug.assert(peer.test_no_memory_observer == null);
+        peer.test_no_memory_observer = .{ .context = context, .notify = notify };
+    }
+
+    fn admissionFault(peer: *Peer, interface: *const protocol.Interface) !void {
+        if (comptime testing_build) {
+            if (peer.test_admission_fault) |*fault| {
+                if (protocol.request.interfaceMatches(fault.interface, interface)) {
+                    fault.remaining -= 1;
+                    if (fault.remaining == 0) {
+                        peer.test_admission_fault = null;
+                        return error.OutOfMemory;
+                    }
+                }
+            }
+        }
+    }
 
     /// Validate and consume a caller-owned connected Unix stream. Every peer
     /// of one display borrows the same stable resource sequence until close.
@@ -338,6 +374,13 @@ pub const Peer = struct {
         wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, args);
     }
 
+    /// Flush only already queued events, without consuming new requests.
+    /// The caller must be outside its borrowed dispatch callback.
+    pub fn flushOutgoing(peer: *Peer) !void {
+        if (peer.dispatching) return error.Reentrant;
+        if (peer.writable()) try peer.flush();
+    }
+
     fn flush(peer: *Peer) !void {
         const remaining = peer.outgoing.items[peer.outgoing_head..];
         const progress = socket.send(peer.fd, remaining, peer.outgoing_fds[0..peer.outgoing_fd_count]) catch |err| {
@@ -369,6 +412,12 @@ pub const Peer = struct {
     }
 
     fn refuse(peer: *Peer, id: Id, code: u32, message: [:0]const u8) !void {
+        if (comptime testing_build) {
+            if (id == .display and code == 2) if (peer.test_no_memory_observer) |observer| {
+                peer.test_no_memory_observer = null;
+                observer.notify(peer, observer.context);
+            };
+        }
         try peer.emit(.display, &core.display, core.display_event.@"error", &.{ .{ .object = id }, .{ .uint = code }, .{ .string = message } });
         peer.terminal = true;
         peer.discardFds();
@@ -537,6 +586,7 @@ pub const Peer = struct {
 
     fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, implementation: Implementation) !void {
         std.debug.assert(!id.isServer());
+        try peer.admissionFault(iface);
         const index = @backingInt(id);
         if (index >= peer.client_resources.items.len) {
             const additional = @as(usize, index) + 1 - peer.client_resources.items.len;
@@ -860,7 +910,10 @@ pub const Peer = struct {
                     peer.active_fd_count = 0;
                     peer.active_destructor = null;
                 }
-                try live.implementation.handler(peer, h.object, h.opcode, args, live.implementation.context);
+                live.implementation.handler(peer, h.object, h.opcode, args, live.implementation.context) catch |err| switch (err) {
+                    error.OutOfMemory => return peer.refuse(.display, 2, "out of memory"),
+                    else => return err,
+                };
             }
             if (!peer.terminal) peer.finishRequestFds(fd_count);
             peer.incoming_len -= h.size;
