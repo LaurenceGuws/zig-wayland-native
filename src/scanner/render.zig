@@ -180,8 +180,9 @@ const Renderer = struct {
         for (r.namespaces.keys()) |ns| try names.put(r.arena, ns, {});
         for (siblings) |s| try names.put(r.arena, s.type_name, {});
         for (placement.interface.requests) |m| try names.put(r.arena, try camel(r.arena, m.name, false), {});
+        for (placement.interface.events) |m| try names.put(r.arena, try r.sendName(m), {});
         for (placement.interface.enums) |e| try names.put(r.arena, try r.enumTypeName(e), {});
-        for ([_][]const u8{ "interface", "Event", "Request", "self", "session" }) |name| try names.put(r.arena, name, {});
+        for ([_][]const u8{ "interface", "Event", "Request", "self", "session", "peer", "context", "callbacks", "created" }) |name| try names.put(r.arena, name, {});
         return names;
     }
 
@@ -212,6 +213,7 @@ const Renderer = struct {
         try r.events(placement, i.*);
         try r.serverRequests(placement, i.*);
         for (i.requests, 0..) |m, opcode| try r.request(placement, m, @intCast(opcode), scope);
+        for (i.events, 0..) |m, opcode| try r.sendEvent(placement, m, @intCast(opcode), scope);
 
         try w.writeAll("};\n\n");
     }
@@ -470,6 +472,68 @@ const Renderer = struct {
         }
     }
 
+    fn sendName(r: *Renderer, m: model.Message) ![]const u8 {
+        return std.fmt.allocPrint(r.arena, "send{s}", .{try camel(r.arena, m.name, true)});
+    }
+
+    /// The server sends ordinary events and atomically introduces new child
+    /// resources through the same exact-occurrence interface check.
+    fn sendEvent(r: *Renderer, placement: *const Placement, m: model.Message, opcode: u16, scope: std.StringHashMapUnmanaged(void)) !void {
+        const w = r.w;
+        var taken = try scope.clone(r.arena);
+        var child: ?model.Arg = null;
+        const names = try r.arena.alloc([]const u8, m.args.len);
+        for (m.args, names) |a, *name| {
+            name.* = try uniqueName(r.arena, &taken, a.name);
+            if (a.type != .new_id) continue;
+            if (child != null) return r.fail("event {s}.{s} creates more than one object", .{ placement.interface.name, m.name });
+            child = a;
+        }
+        try writeDoc(w, m.description, .{ .since = m.since, .deprecated_since = m.deprecated_since, .destructor = m.destructor, .args = m.args });
+        try w.print("pub fn {f}(self: {f}, peer: anytype", .{ std.zig.fmtId(try r.sendName(m)), std.zig.fmtId(placement.type_name) });
+        if (child != null) try w.writeAll(", context: anytype, comptime callbacks: anytype");
+        for (m.args, names) |a, name| {
+            if (a.type == .new_id) continue;
+            try w.print(", {f}: {s}", .{ std.zig.fmtId(name), if (a.type == .fd) "protocol.SendFd" else try r.argType(placement, a) });
+        }
+        if (child) |a| {
+            const ty = r.objectPath(a).?;
+            try w.print(") !{s} {{\nconst created = try peer.introduce(protocol.handle(self), &@This().interface, {d}, {s}, context, callbacks, &.{{", .{ ty, opcode, ty });
+        } else {
+            try w.print(") !void {{\ntry peer.sendEvent(protocol.handle(self), &@This().interface, {d}, &.{{", .{opcode});
+        }
+        for (m.args, names) |a, name| {
+            if (a.type == .new_id) continue;
+            try r.outgoingArg(placement, a, name);
+        }
+        try w.writeAll(" });\n");
+        if (child != null) try w.writeAll("return .{ .id = created.id, .stamp = created.stamp };\n");
+        try w.writeAll("}\n\n");
+    }
+
+    fn outgoingArg(r: *Renderer, placement: *const Placement, a: model.Arg, name: []const u8) !void {
+        const w = r.w;
+        const id = std.zig.fmtId(name);
+        try w.writeAll(" ");
+        if (try r.enumRef(placement, a)) |e| {
+            const value = if (e.bitfield)
+                try std.fmt.allocPrint(r.arena, "@as(u32, @bitCast({f}))", .{id})
+            else
+                try std.fmt.allocPrint(r.arena, "@backingInt({f})", .{id});
+            if (a.type == .int) {
+                try w.print(".{{ .int = @bitCast({s}) }},", .{value});
+            } else {
+                try w.print(".{{ .uint = {s} }},", .{value});
+            }
+            return;
+        }
+        switch (a.type) {
+            .int, .uint, .fixed, .string, .array, .fd => try w.print(".{{ .{t} = {f} }},", .{ a.type, id }),
+            .object => try w.print(".{{ .object = protocol.handle({f}) }},", .{id}),
+            .new_id => unreachable,
+        }
+    }
+
     fn request(r: *Renderer, placement: *const Placement, m: model.Message, opcode: u16, scope: std.StringHashMapUnmanaged(void)) !void {
         const w = r.w;
         var taken = try scope.clone(r.arena);
@@ -516,28 +580,14 @@ const Renderer = struct {
 
         try w.print("try session.requestKnown(protocol.handle(self), &@This().interface, {d}, &.{{", .{opcode});
         for (m.args, names) |a, name| {
-            const id = std.zig.fmtId(name);
-            try w.writeAll(" ");
-            if (try r.enumRef(placement, a)) |e| {
-                const value = if (e.bitfield)
-                    try std.fmt.allocPrint(r.arena, "@as(u32, @bitCast({f}))", .{id})
-                else
-                    try std.fmt.allocPrint(r.arena, "@backingInt({f})", .{id});
-                if (a.type == .int) {
-                    try w.print(".{{ .int = @bitCast({s}) }},", .{value});
-                } else {
-                    try w.print(".{{ .uint = {s} }},", .{value});
-                }
-                continue;
-            }
-            switch (a.type) {
-                .int, .uint, .fixed, .string, .array, .fd => try w.print(".{{ .{t} = {f} }},", .{ a.type, id }),
-                .object => try w.print(".{{ .object = protocol.handle({f}) }},", .{id}),
-                .new_id => if (bare_new_id)
+            if (a.type == .new_id) {
+                const id = std.zig.fmtId(name);
+                try w.writeAll(" ");
+                if (bare_new_id)
                     try w.print(".{{ .string = {s}.interface.name }}, .{{ .uint = {s} }}, .{{ .new_id = {f} }},", .{ type_param, version_param, id })
                 else
-                    try w.print(".{{ .new_id = {f} }},", .{id}),
-            }
+                    try w.print(".{{ .new_id = {f} }},", .{id});
+            } else try r.outgoingArg(placement, a, name);
         }
         try w.writeAll(" });\n");
         if (new_id) |a| {
@@ -834,6 +884,13 @@ test "a small protocol renders as expected" {
         \\        /// Destroys the object.
         \\        pub fn destroy(self: Thing, session: anytype) protocol.Session.RequestError!void {
         \\            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        \\        }
+        \\
+        \\        pub fn sendError(self: Thing, peer: anytype, flags: tst.Thing.Flags, make_child: ?[:0]const u8) !void {
+        \\            try peer.sendEvent(protocol.handle(self), &@This().interface, 0, &.{
+        \\                .{ .uint = @as(u32, @bitCast(flags)) },
+        \\                .{ .string = make_child },
+        \\            });
         \\        }
         \\    };
         \\};

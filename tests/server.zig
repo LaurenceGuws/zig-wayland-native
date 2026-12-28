@@ -1109,7 +1109,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
             try testing.expectError(error.Reentrant, peer.turn());
             t.bound_version = version;
             t.stamp = peer.resource(id).?.stamp;
-            try peer.sendEvent(id, t.stamp, 0, &.{.{ .uint = 19 }});
+            try (xdg.WmBase{ .id = id, .stamp = t.stamp }).sendPing(peer, 19);
         }
 
         fn request(peer: *server.Peer, id: protocol.ObjectId, t: *@This(), value: xdg.WmBase.Request) !void {
@@ -1161,7 +1161,8 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try equal(@as(u32, 19), trace.ping);
     try equal(@as(u32, 2), peer.resource(first.id).?.version);
     const old_stamp = trace.stamp;
-    try testing.expectError(error.InvalidOpcode, peer.sendEvent(first.id, old_stamp, 65535, &.{}));
+    try testing.expectError(error.InvalidOpcode, peer.sendEvent(.{ .id = first.id, .stamp = old_stamp }, &xdg.WmBase.interface, 65535, &.{}));
+    try testing.expectError(error.InvalidResource, (wl.Callback{ .id = first.id, .stamp = old_stamp }).sendDone(&peer, 19));
     try first.pong(s, trace.ping);
     try pump(&peer, conn);
     try equal(@as(usize, 1), trace.pongs);
@@ -1174,7 +1175,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try pump(&peer, conn);
     try expect(trace.stamp != old_stamp);
     try equal(@as(u32, 1), trace.bound_version);
-    try testing.expectError(error.InvalidResource, peer.sendEvent(second.id, old_stamp, 0, &.{.{ .uint = 20 }}));
+    try testing.expectError(error.InvalidResource, (xdg.WmBase{ .id = second.id, .stamp = old_stamp }).sendPing(&peer, 20));
     try testing.expectError(error.InvalidResource, peer.retireResource(second.id, old_stamp));
     try second.pong(s, trace.ping);
     try second.destroy(s);
@@ -1224,7 +1225,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
 
         fn bound(peer: *server.Peer, object: protocol.ObjectId, _: u32, _: *@This()) !void {
             const current = peer.resource(object).?;
-            try peer.sendEvent(object, current.stamp, 0, &.{.{ .uint = @bitCast(wl.Seat.Capability{ .keyboard = true }) }});
+            try (wl.Seat{ .id = object, .stamp = current.stamp }).sendCapabilities(peer, .{ .keyboard = true });
         }
 
         fn keyboardRequest(peer: *server.Peer, object: protocol.ObjectId, _: *@This(), request: wl.Keyboard.Request) !void {
@@ -1273,14 +1274,14 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
     };
     try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
     const original = fd;
-    const format: u32 = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1);
-    try testing.expectError(error.InvalidResource, peer.sendEvent(keyboard.id, trace.keyboard_stamp + 1, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } }));
+
+    try testing.expectError(error.InvalidResource, (wl.Keyboard{ .id = keyboard.id, .stamp = trace.keyboard_stamp + 1 }).sendKeymap(&peer, .xkb_v1, .{ .move = &fd }, 6));
     try equal(original, fd);
-    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .duplicate = fd } }, .{ .uint = 6 } });
+    try (wl.Keyboard{ .id = keyboard.id, .stamp = trace.keyboard_stamp }).sendKeymap(&peer, .xkb_v1, .{ .duplicate = fd }, 6);
     try pump(&peer, conn);
     try equal(@as(usize, 1), trace.keymaps);
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
-    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } });
+    try (wl.Keyboard{ .id = keyboard.id, .stamp = trace.keyboard_stamp }).sendKeymap(&peer, .xkb_v1, .{ .move = &fd }, 6);
     try equal(@as(i32, -1), fd);
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
     try peer.turn();
@@ -1290,9 +1291,9 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
     // An unflushed transferred descriptor is still peer-owned and retires on close.
     fd = try backing(4096);
     const unsent = fd;
-    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } });
+    try (wl.Keyboard{ .id = keyboard.id, .stamp = trace.keyboard_stamp }).sendKeymap(&peer, .xkb_v1, .{ .move = &fd }, 6);
     try equal(@as(i32, -1), fd);
-    try testing.expectError(error.DescriptorAliased, peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .duplicate = unsent } }, .{ .uint = 6 } }));
+    try testing.expectError(error.DescriptorAliased, (wl.Keyboard{ .id = keyboard.id, .stamp = trace.keyboard_stamp }).sendKeymap(&peer, .xkb_v1, .{ .duplicate = unsent }, 6));
     // Saturate this private socket after its final client observation. The
     // queued event must retain its FD on an actual EAGAIN, not merely a model.
     const filler: [4096]u8 = @splat(0);
@@ -1498,7 +1499,7 @@ test "server-created data offers publish densely and reuse only retired occurren
     // leaked reservation or gap in the first server-created wire ID.
     var full = false;
     for (0..2048) |_| {
-        peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = .{ .id = .null, .stamp = 0 } }}) catch |err| {
+        (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, null) catch |err| {
             try equal(error.OutputCapacity, err);
             full = true;
             break;
@@ -1508,19 +1509,19 @@ test "server-created data offers publish densely and reuse only retired occurren
     try expect(peer.outgoing.items.len > 8 * 1024);
     try testing.expectError(error.OutputCapacity, peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
     try expect(!peer.globalAvailable(23));
-    try testing.expectError(error.OutputCapacity, peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{}));
+    try testing.expectError(error.OutputCapacity, (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }));
     try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
     try pump(&peer, conn);
     try peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager });
     try expect(peer.globalAvailable(23));
     try pump(&peer, conn);
-    const first = try peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+    const first = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });
     try equal(@as(protocol.ObjectId, @fromBackingInt(protocol.ObjectId.server_start)), first.id);
     try equal(@as(u32, 3), peer.resource(first.id).?.version);
     try testing.expectError(error.NotDestructor, peer.retireResource(first.id, first.stamp));
-    try peer.sendEvent(first.id, first.stamp, 0, &.{.{ .string = "text/plain" }});
-    try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = first }});
-    try testing.expectError(error.InvalidResource, peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = parent }}));
+    try first.sendOffer(&peer, "text/plain");
+    try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, first);
+    try testing.expectError(error.InvalidResource, peer.sendEvent(parent, &wl.DataDevice.interface, 5, &.{.{ .object = parent }}));
     try pump(&peer, conn);
     try equal(@as(usize, 1), trace.mime_count);
     try equal(@as(usize, 1), trace.selections);
@@ -1530,12 +1531,12 @@ test "server-created data offers publish densely and reuse only retired occurren
     try pump(&peer, conn);
     try equal(@as(usize, 1), trace.retired);
     try expect(peer.resource(first.id) == null);
-    const second = try peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+    const second = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });
     try equal(first.id, second.id);
     try expect(first.stamp != second.stamp);
-    try testing.expectError(error.InvalidResource, peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = first }}));
-    try peer.sendEvent(second.id, second.stamp, 0, &.{.{ .string = "text/plain" }});
-    try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = second }});
+    try testing.expectError(error.InvalidResource, (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, first));
+    try second.sendOffer(&peer, "text/plain");
+    try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, second);
     try pump(&peer, conn);
     try expect(trace.offer.?.stamp != old.stamp);
     try equal(@as(usize, 2), trace.selections);

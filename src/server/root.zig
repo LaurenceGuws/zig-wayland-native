@@ -530,9 +530,9 @@ pub const Peer = struct {
     /// Introduce one server-created child in the event that publishes it.
     /// No externally visible reservation, no sparse ID, and no ownership
     /// transfer if the event cannot be queued.
-    pub fn introduce(peer: *Peer, parent: protocol.Handle, opcode: u16, comptime T: type, context: anytype, comptime callbacks: anytype, args: []const protocol.request.Arg) !protocol.Handle {
+    pub fn introduce(peer: *Peer, parent: protocol.Handle, iface: *const protocol.Interface, opcode: u16, comptime T: type, context: anytype, comptime callbacks: anytype, args: []const protocol.request.Arg) !protocol.Handle {
         const live = peer.resource(parent.id) orelse return error.InvalidResource;
-        if (peer.terminal or live.stamp != parent.stamp) return error.InvalidResource;
+        if (peer.terminal or live.stamp != parent.stamp or !protocol.request.interfaceMatches(live.interface, iface)) return error.InvalidResource;
         if (opcode >= live.interface.events.len or live.interface.events[opcode].since > live.version) return error.InvalidOpcode;
         const spec = live.interface.events[opcode];
         if (spec.args.len != args.len + 1 or spec.args.len > wire.max_args) return error.InvalidArgument;
@@ -562,16 +562,17 @@ pub const Peer = struct {
         @memcpy(values[0..at], args[0..at]);
         values[at] = .{ .new_id = handle };
         @memcpy(values[at + 1 .. spec.args.len], args[at..]);
-        try peer.sendEvent(parent.id, parent.stamp, opcode, values[0..spec.args.len]);
+        try peer.sendEvent(parent, iface, opcode, values[0..spec.args.len]);
         return handle;
     }
 
     /// Queue an event for the exact still-live occurrence. Descriptor
     /// authority transfers only after the entire event is admitted. A new
     /// server ID is only valid when reserved by introduce for this event.
-    pub fn sendEvent(peer: *Peer, id: Id, stamp: u64, opcode: u16, args: []const protocol.request.Arg) !void {
+    pub fn sendEvent(peer: *Peer, receiver: protocol.Handle, iface: *const protocol.Interface, opcode: u16, args: []const protocol.request.Arg) !void {
+        const id = receiver.id;
         const live = peer.resource(id) orelse return error.InvalidResource;
-        if (live.stamp != stamp or peer.terminal) return error.InvalidResource;
+        if (live.stamp != receiver.stamp or peer.terminal or !protocol.request.interfaceMatches(live.interface, iface)) return error.InvalidResource;
         if (opcode >= live.interface.events.len or live.interface.events[opcode].since > live.version) return error.InvalidOpcode;
         const spec = live.interface.events[opcode];
         if (spec.args.len != args.len or args.len > wire.max_args) return error.InvalidArgument;

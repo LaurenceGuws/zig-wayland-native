@@ -50,6 +50,13 @@ wire IDs until the server admits them against its own resources; the dynamic
 descriptors borrow from the supplied message; the decoder does not transfer
 ownership or perform I/O.
 
+Each interface also has generated `sendEventName` methods for the server.
+They accept a typed exact receiver and typed event arguments (including an
+explicit `SendFd` duplicate or move). Events that introduce an object take
+the child's context and handlers, use the same atomic admission transaction,
+and return the child's typed handle. There is no hand-authored opcode or
+second descriptor lifetime path.
+
 ## Experimental server
 
 The `server` module is a separate Linux-only role, **not a compositor**.

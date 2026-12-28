@@ -109,8 +109,7 @@ fn retire(fixture: *Fixture, id: Id) !void {
 
 fn emit(fixture: *Fixture, id: Id, iface: *const protocol.Interface, opcode: u16, args: []const protocol.request.Arg) !void {
     const resource = fixture.peer.resource(id) orelse return error.InvalidResource;
-    if (resource.interface != iface) return error.InvalidResource;
-    try fixture.peer.sendEvent(id, resource.stamp, opcode, args);
+    try fixture.peer.sendEvent(.{ .id = id, .stamp = resource.stamp }, iface, opcode, args);
 }
 
 fn shmBound(_: *server.Peer, id: Id, _: u32, fixture: *Fixture) !void {

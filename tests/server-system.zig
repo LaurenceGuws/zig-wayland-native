@@ -521,14 +521,14 @@ test "independent system keyboard receives a real server-owned descriptor" {
                 .get_keyboard => |keyboard| {
                     try expect(try peer.admitResource(keyboard.id, wl.Keyboard, peer.resource(object).?.version, t, .{ .request = keyboardRequest }));
                     const stamp = peer.resource(keyboard.id).?.stamp;
-                    try peer.sendEvent(keyboard.id, stamp, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = .{ .duplicate = t.fd } }, .{ .uint = 6 } });
+                    try (wl.Keyboard{ .id = keyboard.id, .stamp = stamp }).sendKeymap(peer, .xkb_v1, .{ .duplicate = t.fd }, 6);
                 },
                 .release => try peer.retireResource(object, peer.resource(object).?.stamp),
                 else => return error.UnexpectedRequest,
             }
         }
         fn bound(peer: *server.Peer, object: Id, _: u32, _: *@This()) !void {
-            try peer.sendEvent(object, peer.resource(object).?.stamp, 0, &.{.{ .uint = @bitCast(wl.Seat.Capability{ .keyboard = true }) }});
+            try (wl.Seat{ .id = object, .stamp = peer.resource(object).?.stamp }).sendCapabilities(peer, .{ .keyboard = true });
         }
         fn keyboardRequest(peer: *server.Peer, object: Id, _: *@This(), request: wl.Keyboard.Request) !void {
             switch (request) {
@@ -665,15 +665,15 @@ test "independent system data device receives and reuses an introduced server ID
     try equal(@as(c_int, 0), c.wl_data_device_add_listener(device, &External.device_listener, &external));
     try drive(&peer, display, &trace, 2);
     const parent = external.device.?;
-    var previous: ?Handle = null;
+    var previous: ?wl.DataOffer = null;
     for (0..2) |i| {
-        const offer = try peer.introduce(parent, 0, wl.DataOffer, &external, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+        const offer = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &external, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });
         if (previous) |old| {
             try equal(old.id, offer.id);
             try expect(old.stamp != offer.stamp);
         }
-        try peer.sendEvent(offer.id, offer.stamp, 0, &.{.{ .string = "text/plain" }});
-        try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = offer }});
+        try offer.sendOffer(&peer, "text/plain");
+        try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendSelection(&peer, offer);
         try drive(&peer, display, &trace, @intCast(3 + i * 2));
         try expect(external.listener_ok);
         try equal(@backingInt(offer.id), external.offer_id);
