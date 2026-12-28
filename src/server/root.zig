@@ -391,8 +391,7 @@ pub const Peer = struct {
         try peer.retire(id);
     }
 
-    fn createBuffer(peer: *Peer, id: Id, new_id: Id, offset: i32, width: i32, height: i32, stride: i32, format: u32) !void {
-        const pixel_format: wl.Shm.Format = @fromBackingInt(format);
+    fn createBuffer(peer: *Peer, id: Id, new_id: Id, offset: i32, width: i32, height: i32, stride: i32, pixel_format: wl.Shm.Format) !void {
         if (pixel_format != .argb8888 and pixel_format != .xrgb8888)
             return peer.refuse(id, 0, "unsupported SHM format");
         if (offset < 0 or width <= 0 or height <= 0 or stride <= 0)
@@ -417,14 +416,14 @@ pub const Peer = struct {
         peer.objects[@backingInt(new_id)] = .buffer;
     }
 
-    fn createPool(peer: *Peer, shm: Id, id: Id, size: i32) !void {
+    fn createPool(peer: *Peer, shm: Id, id: Id, fd: Fd, size: i32) !void {
         if (size <= 0 or size > pool_max_bytes) return peer.refuse(shm, 1, "invalid pool size");
         const slot = for (&peer.pools) |*slot| {
             if (slot.* == null) break slot;
         } else return peer.refuse(.display, 2, "pool limit");
         if (!try peer.validateNew(id)) return;
         // No resource or FD transfer before exact request admission checks.
-        const fd = peer.incoming_fds[0];
+        std.debug.assert(peer.incoming_fd_count > 0 and peer.incoming_fds[0] == fd);
         const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
         slot.* = .{ .id = id, .fd = fd, .memory = memory };
         peer.objects[@backingInt(id)] = .pool;
@@ -481,72 +480,94 @@ pub const Peer = struct {
                 if (peer.incoming_len == peer.incoming.len) return peer.refuse(h.object, 1, "missing descriptor");
                 return;
             }
-            var args: [wire.max_args]protocol.Arg = undefined;
-            wire.decodeArgs(peer.incoming[wire.header_size..h.size], spec.args, peer.incoming_fds[0..fd_count], args[0..spec.args.len]) catch
-                return peer.refuse(h.object, 1, "invalid arguments");
+            const payload = peer.incoming[wire.header_size..h.size];
+            const fds = peer.incoming_fds[0..fd_count];
+            // The scanner decodes the exact request at the negotiated version.
+            // The role still owns admission, reference checks and side effects.
             switch (kind) {
-                .display => switch (h.opcode) {
-                    core.display_request.sync => {
-                        const id = args[0].new_id;
-                        if (try peer.admit(id, .retiring)) {
-                            peer.serial +%= 1;
-                            try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
-                            try peer.retire(id);
-                        }
-                    },
-                    core.display_request.get_registry => {
-                        const id = args[0].new_id;
-                        if (try peer.admit(id, .registry)) {
-                            try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global_name }, .{ .string = wl.Fixes.interface.name }, .{ .uint = 1 } });
-                            if (peer.shm_pools) {
-                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = shm_name }, .{ .string = wl.Shm.interface.name }, .{ .uint = 1 } });
-                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = compositor_name }, .{ .string = wl.Compositor.interface.name }, .{ .uint = 1 } });
+                .display => {
+                    const request = wl.Display.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    switch (request) {
+                        .sync => |sync| {
+                            const id = sync.callback;
+                            if (try peer.admit(id, .retiring)) {
+                                peer.serial +%= 1;
+                                try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
+                                try peer.retire(id);
                             }
-                        }
-                    },
-                    else => unreachable,
+                        },
+                        .get_registry => |registry| {
+                            const id = registry.registry;
+                            if (try peer.admit(id, .registry)) {
+                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global_name }, .{ .string = wl.Fixes.interface.name }, .{ .uint = 1 } });
+                                if (peer.shm_pools) {
+                                    try peer.emit(id, &core.registry, 0, &.{ .{ .uint = shm_name }, .{ .string = wl.Shm.interface.name }, .{ .uint = 1 } });
+                                    try peer.emit(id, &core.registry, 0, &.{ .{ .uint = compositor_name }, .{ .string = wl.Compositor.interface.name }, .{ .uint = 1 } });
+                                }
+                            }
+                        },
+                    }
                 },
                 .registry => {
-                    if (args[2].uint != 1) return peer.refuse(h.object, 0, "unknown global or version");
-                    const name = args[1].string.?;
-                    if (args[0].uint == global_name and std.mem.eql(u8, name, wl.Fixes.interface.name)) {
-                        _ = try peer.admit(args[3].new_id, .fixes);
-                    } else if (peer.shm_pools and args[0].uint == shm_name and std.mem.eql(u8, name, wl.Shm.interface.name)) {
-                        const id = args[3].new_id;
+                    const request = wl.Registry.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    const bind = request.bind;
+                    if (bind.id.version != 1) return peer.refuse(h.object, 0, "unknown global or version");
+                    const id = bind.id.id;
+                    const name = bind.id.interface;
+                    if (bind.name == global_name and std.mem.eql(u8, name, wl.Fixes.interface.name)) {
+                        _ = try peer.admit(id, .fixes);
+                    } else if (peer.shm_pools and bind.name == shm_name and std.mem.eql(u8, name, wl.Shm.interface.name)) {
                         if (try peer.admit(id, .shm)) {
                             try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
                             try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
                         }
-                    } else if (peer.shm_pools and args[0].uint == compositor_name and std.mem.eql(u8, name, wl.Compositor.interface.name)) {
-                        _ = try peer.admit(args[3].new_id, .compositor);
+                    } else if (peer.shm_pools and bind.name == compositor_name and std.mem.eql(u8, name, wl.Compositor.interface.name)) {
+                        _ = try peer.admit(id, .compositor);
                     } else return peer.refuse(h.object, 0, "unknown global or version");
                 },
-                .fixes => switch (h.opcode) {
-                    0 => try peer.retire(h.object),
-                    1 => {
-                        const id = args[0].object;
-                        if (peer.object(id) != .registry) return peer.refuse(h.object, 0, "unknown registry");
-                        try peer.retire(id);
-                    },
-                    else => unreachable,
+                .fixes => {
+                    const request = wl.Fixes.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    switch (request) {
+                        .destroy => try peer.retire(h.object),
+                        .destroy_registry => |destroy| {
+                            if (peer.object(destroy.registry) != .registry) return peer.refuse(h.object, 0, "unknown registry");
+                            try peer.retire(destroy.registry);
+                        },
+                        else => unreachable,
+                    }
                 },
-                .shm => try peer.createPool(h.object, args[0].new_id, args[2].int),
-                .pool => switch (h.opcode) {
-                    0 => try peer.createBuffer(h.object, args[0].new_id, args[1].int, args[2].int, args[3].int, args[4].int, args[5].uint),
-                    1 => try peer.destroyPool(h.object),
-                    2 => try peer.resizePool(h.object, args[0].int),
-                    else => unreachable,
+                .shm => {
+                    const request = wl.Shm.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    const pool = request.create_pool;
+                    try peer.createPool(h.object, pool.id, pool.fd, pool.size);
                 },
-                .buffer => try peer.destroyBuffer(h.object),
-                .compositor => switch (h.opcode) {
-                    0 => try peer.createSurface(args[0].new_id),
-                    else => return peer.refuse(.display, 1, "region unsupported"),
+                .pool => {
+                    const request = wl.ShmPool.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    switch (request) {
+                        .create_buffer => |buffer| try peer.createBuffer(h.object, buffer.id, buffer.offset, buffer.width, buffer.height, buffer.stride, buffer.format),
+                        .destroy => try peer.destroyPool(h.object),
+                        .resize => |resize| try peer.resizePool(h.object, resize.size),
+                    }
                 },
-                .surface => switch (h.opcode) {
-                    0 => try peer.destroySurface(h.object),
-                    1 => try peer.attach(h.object, args[0].object, args[1].int, args[2].int),
-                    6 => try peer.commitSurface(h.object),
-                    else => return peer.refuse(.display, 1, "surface request unsupported"),
+                .buffer => {
+                    _ = wl.Buffer.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    try peer.destroyBuffer(h.object);
+                },
+                .compositor => {
+                    const request = wl.Compositor.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    switch (request) {
+                        .create_surface => |surface| try peer.createSurface(surface.id),
+                        else => return peer.refuse(.display, 1, "region unsupported"),
+                    }
+                },
+                .surface => {
+                    const request = wl.Surface.Request.decode(h.opcode, 1, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
+                    switch (request) {
+                        .destroy => try peer.destroySurface(h.object),
+                        .attach => |attachment| try peer.attach(h.object, attachment.buffer, attachment.x, attachment.y),
+                        .commit => try peer.commitSurface(h.object),
+                        else => return peer.refuse(.display, 1, "surface request unsupported"),
+                    }
                 },
                 else => unreachable,
             }

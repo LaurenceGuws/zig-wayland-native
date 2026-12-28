@@ -41,6 +41,15 @@ and a method per request, which queues it through the connection's `protocol.Req
 that creates an object returns it, typed, and `wl_registry.bind` takes the
 type to bind as a parameter.
 
+The same scanner generates a server-side `Request` union and
+`Request.decode(opcode, version, payload, fds)` for each interface. It checks
+the negotiated version, exact payload and descriptor count, and exposes the
+request's named fields. Object arguments and newly allocated IDs remain raw
+wire IDs until the server admits them against its own resources; the dynamic
+`new_id` form includes the interface name and version. Strings, arrays and
+descriptors borrow from the supplied message; the decoder does not transfer
+ownership or perform I/O.
+
 ## Experimental server
 
 The `server` module is a separate Linux-only role, **not a compositor**.
@@ -50,7 +59,7 @@ socket. Keep the peer in a stable owner slot, do not copy it or retain
 descriptor aliases, and close it when finished. Each peer has independent
 bounded object IDs (1 through 255), one 4 KiB incoming buffer and one 8 KiB
 outgoing buffer. The server reuses the protocol codec and generated interface
-metadata, not the client's connection or object lifecycle.
+metadata, not the client's connection or object lifecycle. All supported requests now use the generated typed decoder.
 
 Supported in this prototype: display sync and registry creation, discovery
 and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,

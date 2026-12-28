@@ -80,6 +80,11 @@ test "binding a global" {
     try expectWords(&.{ 2, 40 << 16 | 0, 7, 14 }, bind[0..16]);
     try testing.expectEqualStrings("wl_compositor\x00\x00\x00", bind[16..32]);
     try expectWords(&.{ 5, 3 }, bind[32..40]);
+    const decoded = try wl.Registry.Request.decode(0, 1, bind[wire.header_size..], &.{});
+    try testing.expectEqual(@as(u32, 7), decoded.bind.name);
+    try testing.expectEqualStrings("wl_compositor", decoded.bind.id.interface);
+    try testing.expectEqual(@as(u32, 5), decoded.bind.id.version);
+    try testing.expectEqual(compositor.id, decoded.bind.id.id);
 
     // A version newer than these bindings know is refused.
     try testing.expectError(error.UnsupportedVersion, registry.bind(s.requests(), 8, wl.Compositor, 99));
@@ -544,4 +549,39 @@ test "R4 duplicate delete_id cannot retire a vacant slot twice" {
     try s.feed(deletion);
     try testing.expectError(error.InvalidMessage, s.nextEvent());
     try testing.expectError(error.SessionFailed, compositor.createRegion(s.requests()));
+}
+
+test "server request decodes nullable wire object and checks negotiated version" {
+    var bytes: [32]u8 = undefined;
+    const args = [_]protocol.Arg{ .{ .object = .null }, .{ .int = -2 }, .{ .int = 3 } };
+    const size = try wire.encodedSize(wl.Surface.interface.requests[1].args, &args);
+    wire.encode(bytes[0..size], @fromBackingInt(@intCast(5)), 1, &args);
+    const request = try wl.Surface.Request.decode(1, 1, bytes[wire.header_size..size], &.{});
+    try testing.expectEqual(protocol.ObjectId.null, request.attach.buffer);
+    try testing.expectEqual(@as(i32, -2), request.attach.x);
+    try testing.expectEqual(@as(i32, 3), request.attach.y);
+    try testing.expectError(error.InvalidMessage, wl.Surface.Request.decode(1, 1, bytes[wire.header_size .. size - 4], &.{}));
+    try testing.expectError(error.InvalidOpcode, wl.Surface.Request.decode(65535, 1, &.{}, &.{}));
+    // damage_buffer is since version 4.
+    try testing.expectError(error.UnsupportedVersion, wl.Surface.Request.decode(9, 3, &.{}, &.{}));
+    try testing.expectError(error.UnsupportedVersion, wl.Surface.Request.decode(1, 0, bytes[wire.header_size..size], &.{}));
+}
+
+test "server request preserves descriptor and typed enum without taking ownership" {
+    var bytes: [40]u8 = undefined;
+    const args = [_]protocol.Arg{ .{ .new_id = @fromBackingInt(@intCast(7)) }, .{ .fd = 42 }, .{ .int = 8192 } };
+    const size = try wire.encodedSize(wl.Shm.interface.requests[0].args, &args);
+    wire.encode(bytes[0..size], @fromBackingInt(@intCast(4)), 0, &args);
+    const request = try wl.Shm.Request.decode(0, 1, bytes[wire.header_size..size], &.{42});
+    try testing.expectEqual(@as(protocol.ObjectId, @fromBackingInt(@intCast(7))), request.create_pool.id);
+    try testing.expectEqual(@as(protocol.Fd, 42), request.create_pool.fd);
+    try testing.expectEqual(@as(i32, 8192), request.create_pool.size);
+    try testing.expectError(error.InvalidMessage, wl.Shm.Request.decode(0, 1, bytes[wire.header_size..size], &.{}));
+    try testing.expectError(error.InvalidMessage, wl.Shm.Request.decode(0, 1, bytes[wire.header_size..size], &.{ 42, 43 }));
+    const buffer_args = [_]protocol.Arg{ .{ .new_id = @fromBackingInt(@intCast(8)) }, .{ .int = 0 }, .{ .int = 32 }, .{ .int = 16 }, .{ .int = 128 }, .{ .uint = @backingInt(wl.Shm.Format.xrgb8888) } };
+    const buffer_size = try wire.encodedSize(wl.ShmPool.interface.requests[0].args, &buffer_args);
+    wire.encode(bytes[0..buffer_size], @fromBackingInt(@intCast(7)), 0, &buffer_args);
+    const decoded = try wl.ShmPool.Request.decode(0, 1, bytes[wire.header_size..buffer_size], &.{});
+    try testing.expectEqual(wl.Shm.Format.xrgb8888, decoded.create_buffer.format);
+    try testing.expectEqual(@as(i32, 128), decoded.create_buffer.stride);
 }

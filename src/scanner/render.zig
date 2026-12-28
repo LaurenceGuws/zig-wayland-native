@@ -13,6 +13,7 @@
 //!   `enum(u32)`, or a `packed struct(u32)` of flags for a bitfield;
 //! - `Event`, a tagged union of everything the compositor can send it, with
 //!   a `decode` that makes one from a `protocol.Message`;
+//! - `Request`, a tagged union decoding client requests for a server;
 //! - a method per request, which queues it through a checked backend request borrow. One that
 //!   creates an object returns it, typed.
 //!
@@ -180,13 +181,14 @@ const Renderer = struct {
         for (siblings) |s| try names.put(r.arena, s.type_name, {});
         for (placement.interface.requests) |m| try names.put(r.arena, try camel(r.arena, m.name, false), {});
         for (placement.interface.enums) |e| try names.put(r.arena, try r.enumTypeName(e), {});
-        for ([_][]const u8{ "interface", "Event", "self", "session" }) |name| try names.put(r.arena, name, {});
+        for ([_][]const u8{ "interface", "Event", "Request", "self", "session" }) |name| try names.put(r.arena, name, {});
         return names;
     }
 
     fn enumTypeName(r: *Renderer, e: model.Enum) ![]const u8 {
         const name = try camel(r.arena, e.name, true);
         if (std.mem.eql(u8, name, "Event")) return "EventEnum";
+        if (std.mem.eql(u8, name, "Request")) return "RequestEnum";
         return name;
     }
 
@@ -208,6 +210,7 @@ const Renderer = struct {
 
         const scope = try r.scopeNames(placement, siblings);
         try r.events(placement, i.*);
+        try r.serverRequests(placement, i.*);
         for (i.requests, 0..) |m, opcode| try r.request(placement, m, @intCast(opcode), scope);
 
         try w.writeAll("};\n\n");
@@ -368,7 +371,7 @@ const Renderer = struct {
             try w.print("{d} => .{{ .{f} = .{{", .{ opcode, std.zig.fmtId(m.name) });
             for (m.args, 0..) |a, n| {
                 try w.print(" .{f} = ", .{std.zig.fmtId(a.name)});
-                try r.decodeExpr(placement, a, n);
+                try r.decodeExpr(placement, a, n, false);
                 try w.writeAll(",");
             }
             try w.writeAll(" } },\n");
@@ -376,13 +379,74 @@ const Renderer = struct {
         try w.writeAll("else => error.InvalidOpcode,\n};\n}\n};\n\n");
     }
 
-    fn decodeExpr(r: *Renderer, placement: *const Placement, a: model.Arg, n: usize) !void {
+    /// Server requests carry wire IDs, not client-side occurrence stamps.
+    /// The server must admit each ID against its own live resources before
+    /// interpreting an object or taking ownership of a descriptor.
+    fn serverRequests(r: *Renderer, placement: *const Placement, i: model.Interface) !void {
         const w = r.w;
+        try w.writeAll("/// Everything a client may request on this object.\npub const Request = union(enum) {\n");
+        for (i.requests) |m| {
+            try writeDoc(w, m.description, .{ .since = m.since, .deprecated_since = m.deprecated_since, .destructor = m.destructor, .args = m.args });
+            try w.print("{f}: struct {{", .{std.zig.fmtId(m.name)});
+            for (m.args) |a| {
+                const ty = switch (a.type) {
+                    .object, .new_id => if (a.type == .new_id and a.interface == null)
+                        "struct { interface: [:0]const u8, version: u32, id: protocol.ObjectId }"
+                    else
+                        "protocol.ObjectId",
+                    else => try r.argType(placement, a),
+                };
+                try w.print("{f}: {s},", .{ std.zig.fmtId(a.name), ty });
+            }
+            try w.writeAll("},\n");
+        }
+        try w.writeAll(
+            \\
+            \\/// Decode one complete request payload against the negotiated version.
+            \\/// Strings, arrays and descriptors remain borrowed from the caller;
+            \\/// object IDs are wire values, not admitted server resources.
+            \\pub fn decode(opcode: u16, version: u32, payload: []const u8, fds: []const protocol.Fd) (protocol.wire.DecodeError || error{ InvalidOpcode, UnsupportedVersion })!Request {
+            \\
+        );
+        try w.print("const iface = &{s}.interface;\n", .{placement.path});
+        try w.writeAll(
+            \\if (opcode >= iface.requests.len) return error.InvalidOpcode;
+            \\const spec = iface.requests[opcode];
+            \\if (version == 0 or version > iface.version or spec.since > version) return error.UnsupportedVersion;
+            \\var storage: [protocol.wire.max_args]protocol.Arg = undefined;
+            \\const args = storage[0..spec.args.len];
+            \\if (fds.len != spec.fdCount()) return error.InvalidMessage;
+            \\try protocol.wire.decodeArgs(payload, spec.args, fds, args);
+            \\return switch (opcode) {
+            \\
+        );
+        for (i.requests, 0..) |m, opcode| {
+            try w.print("{d} => .{{ .{f} = .{{", .{ opcode, std.zig.fmtId(m.name) });
+            var n: usize = 0;
+            for (m.args) |a| {
+                try w.print(" .{f} = ", .{std.zig.fmtId(a.name)});
+                if (a.type == .new_id and a.interface == null) {
+                    try w.print(".{{ .interface = args[{d}].string.?, .version = args[{d}].uint, .id = args[{d}].new_id }}", .{ n, n + 1, n + 2 });
+                    n += 3;
+                } else {
+                    try r.decodeExpr(placement, a, n, true);
+                    n += 1;
+                }
+                try w.writeAll(",");
+            }
+            try w.writeAll(" } },\n");
+        }
+        try w.writeAll("else => error.InvalidOpcode,\n};\n}\n};\n\n");
+    }
+
+    fn decodeExpr(r: *Renderer, placement: *const Placement, a: model.Arg, n: usize, server: bool) !void {
+        const w = r.w;
+        const args = if (server) "args" else "msg.args";
         if (try r.enumRef(placement, a)) |e| {
             const raw = if (a.type == .int)
-                try std.fmt.allocPrint(r.arena, "@as(u32, @bitCast(msg.args[{d}].int))", .{n})
+                try std.fmt.allocPrint(r.arena, "@as(u32, @bitCast({s}[{d}].int))", .{ args, n })
             else
-                try std.fmt.allocPrint(r.arena, "msg.args[{d}].uint", .{n});
+                try std.fmt.allocPrint(r.arena, "{s}[{d}].uint", .{ args, n });
             if (e.bitfield) {
                 try w.print("@bitCast({s})", .{raw});
             } else {
@@ -391,13 +455,18 @@ const Renderer = struct {
             return;
         }
         switch (a.type) {
-            .int, .uint, .fixed, .array, .fd => try w.print("msg.args[{d}].{t}", .{ n, a.type }),
-            .string => try w.print("msg.args[{d}].string{s}", .{ n, if (a.allow_null) "" else ".?" }),
-            .object => if (a.allow_null)
+            .int, .uint, .fixed, .array, .fd => try w.print("{s}[{d}].{t}", .{ args, n, a.type }),
+            .string => try w.print("{s}[{d}].string{s}", .{ args, n, if (a.allow_null) "" else ".?" }),
+            .object => if (server)
+                try w.print("args[{d}].object", .{n})
+            else if (a.allow_null)
                 try w.print("if (msg.args[{d}].object == .null) null else .{{ .id = msg.args[{d}].object, .stamp = msg.arg_stamps[{d}] }}", .{ n, n, n })
             else
                 try w.print(".{{ .id = msg.args[{d}].object, .stamp = msg.arg_stamps[{d}] }}", .{ n, n }),
-            .new_id => try w.print(".{{ .id = msg.args[{d}].new_id, .stamp = msg.arg_stamps[{d}] }}", .{ n, n }),
+            .new_id => if (server)
+                try w.print("args[{d}].new_id", .{n})
+            else
+                try w.print(".{{ .id = msg.args[{d}].new_id, .stamp = msg.arg_stamps[{d}] }}", .{ n, n }),
         }
     }
 
@@ -708,6 +777,42 @@ test "a small protocol renders as expected" {
         \\                        .flags = @bitCast(msg.args[0].uint),
         \\                        .make_child = msg.args[1].string,
         \\                    } },
+        \\                    else => error.InvalidOpcode,
+        \\                };
+        \\            }
+        \\        };
+        \\
+        \\        /// Everything a client may request on this object.
+        \\        pub const Request = union(enum) {
+        \\            /// - `id`: the new thing
+        \\            make_child: struct {
+        \\                id: protocol.ObjectId,
+        \\                mode: tst.Thing.Mode,
+        \\                other: protocol.ObjectId,
+        \\            },
+        \\            /// Since version 2.
+        \\            /// Destroys the object.
+        \\            destroy: struct {},
+        \\
+        \\            /// Decode one complete request payload against the negotiated version.
+        \\            /// Strings, arrays and descriptors remain borrowed from the caller;
+        \\            /// object IDs are wire values, not admitted server resources.
+        \\            pub fn decode(opcode: u16, version: u32, payload: []const u8, fds: []const protocol.Fd) (protocol.wire.DecodeError || error{ InvalidOpcode, UnsupportedVersion })!Request {
+        \\                const iface = &tst.Thing.interface;
+        \\                if (opcode >= iface.requests.len) return error.InvalidOpcode;
+        \\                const spec = iface.requests[opcode];
+        \\                if (version == 0 or version > iface.version or spec.since > version) return error.UnsupportedVersion;
+        \\                var storage: [protocol.wire.max_args]protocol.Arg = undefined;
+        \\                const args = storage[0..spec.args.len];
+        \\                if (fds.len != spec.fdCount()) return error.InvalidMessage;
+        \\                try protocol.wire.decodeArgs(payload, spec.args, fds, args);
+        \\                return switch (opcode) {
+        \\                    0 => .{ .make_child = .{
+        \\                        .id = args[0].new_id,
+        \\                        .mode = @fromBackingInt(args[1].uint),
+        \\                        .other = args[2].object,
+        \\                    } },
+        \\                    1 => .{ .destroy = .{} },
         \\                    else => error.InvalidOpcode,
         \\                };
         \\            }
