@@ -15,6 +15,9 @@ const Trace = struct {
     compositor_name: u32 = 0,
     seat_name: u32 = 0,
     data_manager_name: u32 = 0,
+    output_name: u32 = 0,
+    output_announcements: usize = 0,
+    output_removals: usize = 0,
     globals: u32 = 0,
     data: u32 = 0,
     dones: u32 = 0,
@@ -35,9 +38,15 @@ const Trace = struct {
             trace.seat_name = name;
         } else if (std.mem.eql(u8, std.mem.span(interface), "wl_data_device_manager") and version == 3) {
             trace.data_manager_name = name;
+        } else if (std.mem.eql(u8, std.mem.span(interface), "wl_output") and version == 3) {
+            trace.output_name = name;
+            trace.output_announcements += 1;
         }
     }
-    fn removed(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
+    fn removed(context: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callconv(.c) void {
+        const trace: *Trace = @ptrCast(@alignCast(context));
+        if (name == trace.output_name) trace.output_removals += 1;
+    }
     fn done(context: ?*anyopaque, callback: ?*c.struct_wl_callback, value: u32) callconv(.c) void {
         const trace: *Trace = @ptrCast(@alignCast(context));
         trace.callback_id = c.wl_proxy_get_id(@ptrCast(callback));
@@ -680,4 +689,73 @@ test "independent system data device receives and reuses an introduced server ID
     c.wl_data_device_release(device);
     c.wl_seat_release(seat);
     try drive(&peer, display, &trace, 7);
+}
+
+test "independent registries see dynamic global withdrawal and racing bind" {
+    const External = struct {
+        bound_withdrawn: usize = 0,
+        releases: usize = 0,
+
+        fn request(peer: *server.Peer, object: Id, t: *@This(), value: wl.Output.Request) !void {
+            switch (value) {
+                .release => {
+                    try peer.retireResource(object, peer.resource(object).?.stamp);
+                    t.releases += 1;
+                },
+            }
+        }
+
+        fn bound(peer: *server.Peer, _: Id, _: u32, t: *@This()) !void {
+            if (!peer.globalAvailable(41)) t.bound_withdrawn += 1;
+        }
+    };
+    var fds: [2]i32 = undefined;
+    try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    defer peer.close();
+    var external: External = .{};
+    const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
+    defer c.wl_display_disconnect(display);
+    var a: Trace = .{};
+    var b: Trace = .{};
+    var fresh: Trace = .{};
+    const ra = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(ra);
+    const rb = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(rb);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(ra, &Trace.registry_listener, &a));
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(rb, &Trace.registry_listener, &b));
+    try drive(&peer, display, &a, 1);
+    try equal(@as(usize, 0), a.output_announcements);
+    try peer.registerGlobal(41, wl.Output, 3, &external, .{ .request = External.request, .bound = External.bound });
+    try expect(peer.globalAvailable(41));
+    try std.testing.expectError(error.GlobalStillActive, peer.destroyGlobal(41));
+    try drive(&peer, display, &a, 2);
+    try equal(@as(usize, 1), a.output_announcements);
+    try equal(@as(usize, 1), b.output_announcements);
+    // The client queues a real bind before observing the withdrawal.
+    const output: *c.struct_wl_output = @ptrCast(c.wl_registry_bind(ra, a.output_name, &c.wl_output_interface, 3) orelse return error.Output);
+    try peer.withdrawGlobal(41);
+    try expect(!peer.globalAvailable(41));
+    try drive(&peer, display, &a, 3);
+    try equal(@as(usize, 1), a.output_removals);
+    try equal(@as(usize, 1), b.output_removals);
+    try equal(@as(usize, 1), external.bound_withdrawn);
+    c.wl_output_release(output);
+    try drive(&peer, display, &a, 4);
+    try equal(@as(usize, 1), external.releases);
+    const rc = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(rc);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(rc, &Trace.registry_listener, &fresh));
+    try drive(&peer, display, &a, 5);
+    try equal(@as(usize, 0), fresh.output_announcements);
+    // The fixture knows all queued client requests have now drained.
+    try peer.destroyGlobal(41);
+    try std.testing.expectError(error.InvalidGlobal, peer.registerGlobal(41, wl.Output, 3, &external, .{ .request = External.request }));
+    try peer.registerGlobal(42, wl.Output, 3, &external, .{ .request = External.request });
+    try drive(&peer, display, &a, 6);
+    try equal(@as(usize, 2), a.output_announcements);
+    try equal(@as(usize, 2), b.output_announcements);
+    try equal(@as(usize, 1), fresh.output_announcements);
+    try equal(@as(u32, 42), fresh.output_name);
 }

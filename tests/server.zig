@@ -1153,7 +1153,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try pump(&peer, conn);
     try equal(@as(u32, 9), trace.name);
     try equal(@as(u32, 3), trace.advertised);
-    try testing.expectError(error.RegistryStarted, peer.registerGlobal(10, xdg.WmBase, 1, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
+    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 1, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
     const first = try registry.bind(s, trace.name, xdg.WmBase, 2);
     try conn.setListener(first, &trace, External.onPing);
     try pump(&peer, conn);
@@ -1475,7 +1475,7 @@ test "server-created data offers publish densely and reuse only retired occurren
         }
     };
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{ .outgoing_bytes = 16 * 1024 });
     defer peer.close();
     var trace: External = .{};
     try peer.registerGlobal(21, wl.Seat, 7, &trace, .{ .request = External.seat });
@@ -1497,7 +1497,7 @@ test "server-created data offers publish densely and reuse only retired occurren
     // Fill a valid event queue, fail the publication, then prove there is no
     // leaked reservation or gap in the first server-created wire ID.
     var full = false;
-    for (0..1024) |_| {
+    for (0..2048) |_| {
         peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = .{ .id = .null, .stamp = 0 } }}) catch |err| {
             try equal(error.OutputCapacity, err);
             full = true;
@@ -1505,8 +1505,14 @@ test "server-created data offers publish densely and reuse only retired occurren
         };
     }
     try expect(full);
+    try expect(peer.outgoing.items.len > 8 * 1024);
+    try testing.expectError(error.OutputCapacity, peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
+    try expect(!peer.globalAvailable(23));
     try testing.expectError(error.OutputCapacity, peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{}));
     try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
+    try pump(&peer, conn);
+    try peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager });
+    try expect(peer.globalAvailable(23));
     try pump(&peer, conn);
     const first = try peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
     try equal(@as(protocol.ObjectId, @fromBackingInt(protocol.ObjectId.server_start)), first.id);

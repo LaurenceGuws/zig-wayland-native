@@ -64,16 +64,18 @@ finished. Each peer has explicit, allocator-backed client ID, server ID and
 global limits (qualification defaults: 255 addressable client IDs, 64 server
 IDs and 16 globals). The lists grow only for admitted entries, never eagerly
 to their limits; a real 300-resource client and allocation-refusal witnesses
-exercise the ownership. Each peer has one 4 KiB incoming buffer and one 8 KiB
-outgoing buffer. The server reuses the protocol codec and generated interface
+exercise the ownership. Each peer has one 4 KiB incoming buffer and an allocator-backed outgoing queue with an
+explicit byte limit (8 KiB by default). The server reuses the protocol codec and generated interface
 metadata, not the client's connection or object lifecycle. Each admitted
 resource records its actual interface, negotiated version and per-peer
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
 has been sent. All supported requests use the generated typed decoder.
 
-Callers may register bounded static globals on an adopted peer before its first
-registry is exposed. The actual interface, advertised version, typed request
-handler and optional bind/cleanup callbacks form the registration; a bind
+Callers register bounded globals with increasing, never-reused names. Each
+registration announces the global to every existing live registry, with
+queue capacity reserved for the complete batch before publication. The actual
+interface, advertised version, typed request handler and optional bind/cleanup
+callbacks form the registration; a bind
 installs the negotiated resource before invoking the named `.bound` callback.
 A context is a caller-owned stable pointer borrowed for the peer lifetime,
 absent for handlers that do not need one. Child resources use
@@ -93,8 +95,12 @@ Event descriptors
 use the shared duplicate/move transaction, committed only after capacity and
 argument admission. The client and server use the same nonblocking SCM_RIGHTS
 send operation: a positive send retires the descriptor prefix, an interrupted
-or blocked send transfers nothing. Dynamic global removal remains to be
-implemented. Native XDG ping/pong and an
+or blocked send transfers nothing. Withdrawal sends global_remove to all
+existing registries, excludes the global from fresh registries, and preserves
+its bind target for racing client requests. The protocol owner handles inert
+resources and explicitly destroys the withdrawn global only when no further
+bind may arrive; bound resources retain their separate cleanup ownership.
+Native XDG ping/pong and an
 independent libwayland-client compositor/region actor exercise the same
 registration and dispatch path as the caller-owned private fixtures.
 
@@ -150,8 +156,7 @@ The turn is nonblocking. Listener and peer expose level-triggered
 `pollInterest`; when the previous output batch drains, the peer dispatches
 its buffered request suffix before waiting for further ingress. Actual
 pathname clients prove multiple peer progress while a different peer's
-write is blocked. The caller supplies its own reactor; dynamic globals, configurable output queue capacity and the full compositor
-integration remain work to do. SHM and surface policy live only in the caller-owned test fixture, not the
+write is blocked. The caller supplies its own reactor; production event-loop and compositor integration remain work to do. SHM and surface policy live only in the caller-owned test fixture, not the
 server module or a compositor implementation.
 
 ```console

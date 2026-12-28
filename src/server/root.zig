@@ -17,6 +17,7 @@ pub const Limits = struct {
     client_objects: usize = 256,
     server_objects: usize = 64,
     globals: usize = 16,
+    outgoing_bytes: usize = wire.max_message_size * 2,
 };
 const global_name = 1;
 /// An admitted resource's actual protocol and negotiated version. A stamp
@@ -39,6 +40,7 @@ const Global = struct {
     context: ?*anyopaque,
     bound: ?Bind,
     destroy: ?Destroy,
+    removed: bool = false,
 };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
@@ -52,6 +54,7 @@ pub const Peer = struct {
     server_resources: std.ArrayList(Slot) = .empty,
     resource_stamp: u64 = 0,
     globals: std.ArrayList(Global) = .empty,
+    highest_global_name: u32 = 0,
     registry_started: bool = false,
     dispatching: bool = false,
     closing: bool = false,
@@ -63,8 +66,7 @@ pub const Peer = struct {
     allow_request_fds: bool = false,
     active_fd_count: usize = 0,
     active_destructor: ?protocol.Handle = null,
-    outgoing: [wire.max_message_size * 2]u8 = undefined,
-    outgoing_len: usize = 0,
+    outgoing: std.ArrayList(u8) = .empty,
     outgoing_head: usize = 0,
     outgoing_fds: [wire.max_fds_out]Fd = undefined,
     outgoing_fd_count: usize = 0,
@@ -74,7 +76,7 @@ pub const Peer = struct {
     /// Validate and consume a caller-owned connected Unix stream.
     pub fn adopt(source: *Fd, allocator: std.mem.Allocator, limits: Limits) !Peer {
         if (limits.client_objects < 2 or limits.client_objects > Id.server_start or
-            limits.server_objects > @as(usize, std.math.maxInt(u32) - Id.server_start) + 1 or limits.globals == 0)
+            limits.server_objects > @as(usize, std.math.maxInt(u32) - Id.server_start) + 1 or limits.globals == 0 or limits.outgoing_bytes < wire.max_message_size)
             return error.InvalidLimits;
         try socket.validate(source.*);
         var peer: Peer = .{ .fd = source.*, .allocator = allocator, .limits = limits };
@@ -127,11 +129,12 @@ pub const Peer = struct {
             peer.client_resources.deinit(allocator);
             peer.server_resources.deinit(allocator);
             peer.globals.deinit(allocator);
+            peer.outgoing.deinit(allocator);
         }
     }
 
     pub fn writable(peer: *const Peer) bool {
-        return peer.outgoing_head < peer.outgoing_len;
+        return peer.outgoing_head < peer.outgoing.items.len;
     }
 
     pub fn readable(peer: *const Peer) bool {
@@ -188,15 +191,25 @@ pub const Peer = struct {
         if (peer.close_requested) peer.close();
     }
 
+    fn reserveOutput(peer: *Peer, bytes: usize) !void {
+        const queued = peer.outgoing.items.len - peer.outgoing_head;
+        if (bytes > peer.limits.outgoing_bytes - queued) return error.OutputCapacity;
+        if (peer.outgoing_head > 0 and bytes > peer.outgoing.capacity - peer.outgoing.items.len) {
+            std.mem.copyForwards(u8, peer.outgoing.items[0..queued], peer.outgoing.items[peer.outgoing_head..]);
+            peer.outgoing.shrinkRetainingCapacity(queued);
+            peer.outgoing_head = 0;
+        }
+        try protocol.bounded.reserve(&peer.outgoing, peer.allocator.?, bytes, peer.limits.outgoing_bytes);
+    }
+
     fn emit(peer: *Peer, id: Id, iface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg) !void {
         const size = try wire.encodedSize(iface.events[opcode].args, args);
-        if (size > peer.outgoing.len - peer.outgoing_len) return error.OutputCapacity;
-        wire.encode(peer.outgoing[peer.outgoing_len..][0..size], id, opcode, args);
-        peer.outgoing_len += size;
+        try peer.reserveOutput(size);
+        wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, args);
     }
 
     fn flush(peer: *Peer) !void {
-        const remaining = peer.outgoing[peer.outgoing_head..peer.outgoing_len];
+        const remaining = peer.outgoing.items[peer.outgoing_head..];
         const progress = socket.send(peer.fd, remaining, peer.outgoing_fds[0..peer.outgoing_fd_count]) catch |err| {
             peer.close();
             return err;
@@ -213,7 +226,7 @@ pub const Peer = struct {
         }
         if (!peer.writable()) {
             peer.outgoing_head = 0;
-            peer.outgoing_len = 0;
+            peer.outgoing.clearRetainingCapacity();
             // On the same stream the ID can only be re-admitted in a later
             // turn, after its ordered delete_id has been sent.
             for ([_][]Slot{ peer.client_resources.items, peer.server_resources.items }) |slots| {
@@ -393,17 +406,32 @@ pub const Peer = struct {
         return true;
     }
 
-    /// Register one static global before any registry is exposed. A bind
-    /// installs its exact resource before invoking the optional bound callback.
-    /// The supplied context remains borrowed for the live peer.
+    fn reserveRegistryEvent(peer: *Peer, opcode: u16, args: []const protocol.Arg) !void {
+        const size = try wire.encodedSize(core.registry.events[opcode].args, args);
+        var count: usize = 0;
+        for (peer.client_resources.items) |slot| {
+            if (slot == .live and slot.live.resource.interface == &wl.Registry.interface) count += 1;
+        }
+        try peer.reserveOutput(std.math.mul(usize, size, count) catch return error.OutputCapacity);
+    }
+
+    fn emitRegistryEvent(peer: *Peer, opcode: u16, args: []const protocol.Arg) !void {
+        for (peer.client_resources.items, 0..) |slot, index| {
+            if (slot == .live and slot.live.resource.interface == &wl.Registry.interface)
+                try peer.emit(@fromBackingInt(@as(u32, @intCast(index))), &core.registry, opcode, args);
+        }
+    }
+
+    /// Register a never-reused global name and announce it to all currently
+    /// live registries. A bind installs the negotiated resource before the
+    /// optional bound callback. The context remains caller-owned.
     pub fn registerGlobal(peer: *Peer, name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
-        if (peer.dispatching or peer.registry_started) return error.RegistryStarted;
-        if (name == 0 or version == 0 or version > T.interface.version) return error.InvalidGlobal;
-        for (peer.globals.items) |global| {
-            if (global.name == name) return error.InvalidGlobal;
-        }
+        if (peer.dispatching) return error.Reentrant;
+        if (name <= peer.highest_global_name or version == 0 or version > T.interface.version) return error.InvalidGlobal;
         if (peer.globals.items.len == peer.limits.globals) return error.GlobalLimit;
+        const args: []const protocol.Arg = &.{ .{ .uint = name }, .{ .string = T.interface.name }, .{ .uint = version } };
+        try peer.reserveRegistryEvent(0, args);
         try protocol.bounded.reserve(&peer.globals, peer.allocator.?, 1, peer.limits.globals);
         const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
         const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
@@ -416,6 +444,45 @@ pub const Peer = struct {
             .bound = bindHandler(@TypeOf(context), bound),
             .destroy = destroyHandler(@TypeOf(context), destroy),
         });
+        peer.highest_global_name = name;
+        try peer.emitRegistryEvent(0, args);
+    }
+
+    /// Remove the announcement, not the bind target. The protocol owner
+    /// still handles already queued binds and inert bound objects; its
+    /// context must remain valid. No global name is ever recycled.
+    pub fn withdrawGlobal(peer: *Peer, name: u32) !void {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (peer.dispatching) return error.Reentrant;
+        const global = for (peer.globals.items) |*candidate| {
+            if (candidate.name == name and !candidate.removed) break candidate;
+        } else return error.InvalidGlobal;
+        const args: []const protocol.Arg = &.{.{ .uint = name }};
+        try peer.reserveRegistryEvent(1, args);
+        global.removed = true;
+        try peer.emitRegistryEvent(1, args);
+    }
+
+    pub fn globalAvailable(peer: *const Peer, name: u32) bool {
+        for (peer.globals.items) |global| {
+            if (global.name == name) return !global.removed;
+        }
+        return false;
+    }
+
+    /// Caller must establish that no further bind may arrive (e.g. all
+    /// relevant clients have disconnected or acknowledged the withdrawal).
+    /// Already bound resources remain separately owned by their callbacks.
+    pub fn destroyGlobal(peer: *Peer, name: u32) !void {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (peer.dispatching) return error.Reentrant;
+        for (peer.globals.items, 0..) |global, index| {
+            if (global.name != name) continue;
+            if (!global.removed) return error.GlobalStillActive;
+            _ = peer.globals.orderedRemove(index);
+            return;
+        }
+        return error.InvalidGlobal;
     }
 
     /// Allow descriptor-bearing client requests for a configured consumer.
@@ -549,7 +616,7 @@ pub const Peer = struct {
         }
         const size = try wire.encodedSize(spec.args, wire_args[0..args.len]);
         const deletion_bytes: usize = if (spec.destructor and !id.isServer()) wire.header_size + 4 else 0;
-        if (@as(usize, size) + deletion_bytes > peer.outgoing.len - peer.outgoing_len) return error.OutputCapacity;
+        try peer.reserveOutput(@as(usize, size) + deletion_bytes);
         var ops = socket.fd_ops;
         ops.protected_fd = peer.fd;
         ops.claimed = claimedDescriptor;
@@ -557,8 +624,7 @@ pub const Peer = struct {
         try protocol.send_fd.prepare(ops, sources[0..next_fd], peer.outgoing_fds[peer.outgoing_fd_count..][0..next_fd]);
         peer.outgoing_fd_count += next_fd;
         protocol.send_fd.commitMoves(sources[0..next_fd]);
-        wire.encode(peer.outgoing[peer.outgoing_len..][0..size], id, opcode, wire_args[0..args.len]);
-        peer.outgoing_len += size;
+        wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, wire_args[0..args.len]);
         if (introduced) |index| {
             const child = peer.server_resources.items[index].reserved;
             peer.server_resources.items[index] = .{ .live = child };
@@ -637,6 +703,7 @@ pub const Peer = struct {
                 if (try peer.admitResource(id, wl.Registry, 1, null, .{ .request = registryRequest })) {
                     peer.registry_started = true;
                     for (peer.globals.items) |global| {
+                        if (global.removed) continue;
                         try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
                     }
                 }
