@@ -66,7 +66,7 @@ const Surface = struct {
     committed: ?Attachment = null,
 };
 
-sequence: server.ResourceSequence = .{},
+sequence: server.DisplaySequence = .{},
 peer: server.Peer = .{},
 pools: [pool_limit]?Pool = @splat(null),
 buffers: [buffer_limit]?Buffer = @splat(null),

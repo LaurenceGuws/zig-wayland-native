@@ -46,7 +46,7 @@ fn pump(peer: *server.Peer, conn: *client.Connection) !void {
 }
 
 test "consumer bindings identify actual core and extension resources on one peer" {
-    var sequence: server.ResourceSequence = .{};
+    var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
@@ -120,7 +120,7 @@ fn inertRequest(peer: *server.Peer, id: protocol.ObjectId, value: Dmabuf.Request
 }
 
 test "per-bind context identity and an inert resource preserve the wire occurrence" {
-    var sequence: server.ResourceSequence = .{};
+    var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});

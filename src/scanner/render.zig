@@ -419,6 +419,21 @@ const Renderer = struct {
             \\const args = storage[0..spec.args.len];
             \\if (fds.len != spec.fdCount()) return error.InvalidMessage;
             \\try protocol.wire.decodeArgs(payload, spec.args, fds, args);
+            \\return fromArgs(opcode, args);
+            \\}
+            \\
+            \\/// Convert schema-decoded arguments without reading the message again.
+            \\pub fn fromArgs(opcode: u16, args: []const protocol.Arg) error{ InvalidOpcode, InvalidMessage }!Request {
+            \\
+        );
+        try w.print("const iface = &{s}.interface;\n", .{placement.path});
+        try w.writeAll(
+            \\if (opcode >= iface.requests.len) return error.InvalidOpcode;
+            \\const spec = iface.requests[opcode];
+            \\if (args.len != spec.args.len) return error.InvalidMessage;
+            \\for (args, spec.args) |arg, expected| {
+            \\    if (@import("std").meta.activeTag(arg) != expected.kind) return error.InvalidMessage;
+            \\}
             \\return switch (opcode) {
             \\
         );
@@ -856,6 +871,18 @@ test "a small protocol renders as expected" {
         \\                const args = storage[0..spec.args.len];
         \\                if (fds.len != spec.fdCount()) return error.InvalidMessage;
         \\                try protocol.wire.decodeArgs(payload, spec.args, fds, args);
+        \\                return fromArgs(opcode, args);
+        \\            }
+        \\
+        \\            /// Convert schema-decoded arguments without reading the message again.
+        \\            pub fn fromArgs(opcode: u16, args: []const protocol.Arg) error{ InvalidOpcode, InvalidMessage }!Request {
+        \\                const iface = &tst.Thing.interface;
+        \\                if (opcode >= iface.requests.len) return error.InvalidOpcode;
+        \\                const spec = iface.requests[opcode];
+        \\                if (args.len != spec.args.len) return error.InvalidMessage;
+        \\                for (args, spec.args) |arg, expected| {
+        \\                    if (@import("std").meta.activeTag(arg) != expected.kind) return error.InvalidMessage;
+        \\                }
         \\                return switch (opcode) {
         \\                    0 => .{ .make_child = .{
         \\                        .id = args[0].new_id,

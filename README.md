@@ -70,14 +70,14 @@ exe.root_module.addImport("wayland-server", server);
 Core resources and extension resources share interface identity; no second set
 of generated bindings is embedded in the server.
 It takes exclusive ownership of a connected Unix stream explicitly supplied
-by its caller (`server.Peer.adopt(source, allocator, &resource_sequence, limits)`). `server.Listener.open` binds an explicitly
+by its caller (`server.Peer.adopt(source, allocator, &display_sequence, limits)`). `server.Listener.open` binds an explicitly
 named local Unix path in the caller's trusted runtime directory; it refuses
 an existing path, accepts one nonblocking CLOEXEC descriptor at a time, and
 removes only its unchanged bound socket inode. The caller owns readiness and
 every peer's stable slot, not a hidden thread or reactor. All peers of one
-display borrow a single caller-owned `ResourceSequence`, so matching wire
+display borrow a single caller-owned `DisplaySequence`, so matching wire
 IDs and interfaces in different clients cannot accidentally share an
-occurrence identity. Kernel Unix peer credentials are exposed for caller-owned admission policy. Keep the peer at
+occurrence identity, and share its protocol serial counter. Kernel Unix peer credentials are exposed for caller-owned admission policy. Keep the peer at
 that address, do not copy it or retain descriptor aliases, and close it when
 finished. Each peer has explicit, allocator-backed client ID, server ID and
 global limits (qualification defaults: 255 addressable client IDs, 64 server

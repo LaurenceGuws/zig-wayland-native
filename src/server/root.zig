@@ -23,12 +23,19 @@ const global_name = 1;
 
 /// One sequence owned by the display, shared by its admitted peers. A
 /// retained occurrence cannot accidentally address a peer with the same ID.
-pub const ResourceSequence = struct {
-    last: u64 = 0,
+pub const DisplaySequence = struct {
+    last_resource: u64 = 0,
+    serial: u32 = 0,
 
-    fn next(sequence: *ResourceSequence) !u64 {
-        sequence.last = std.math.add(u64, sequence.last, 1) catch return error.ResourceIdentityExhausted;
-        return sequence.last;
+    fn nextResource(sequence: *DisplaySequence) !u64 {
+        sequence.last_resource = std.math.add(u64, sequence.last_resource, 1) catch return error.ResourceIdentityExhausted;
+        return sequence.last_resource;
+    }
+
+    /// The display's protocol serial, shared by every peer and role.
+    pub fn nextSerial(sequence: *DisplaySequence) u32 {
+        sequence.serial +%= 1;
+        return sequence.serial;
     }
 };
 
@@ -39,7 +46,7 @@ pub const Resource = struct {
     version: u32,
     stamp: u64,
 };
-const Handler = *const fn (*Peer, Id, u32, u16, []const u8, []const Fd, ?*anyopaque) anyerror!void;
+const Handler = *const fn (*Peer, Id, u16, []const protocol.Arg, ?*anyopaque) anyerror!void;
 const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
 pub const DestroyReason = enum { retired, disconnected };
 const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
@@ -113,7 +120,7 @@ pub const Peer = struct {
     limits: Limits = .{},
     client_resources: std.ArrayList(Slot) = .empty,
     server_resources: std.ArrayList(Slot) = .empty,
-    resource_sequence: ?*ResourceSequence = null,
+    sequence: ?*DisplaySequence = null,
     globals: std.ArrayList(Announcement) = .empty,
     highest_global_name: u32 = 0,
     registry_started: bool = false,
@@ -131,17 +138,16 @@ pub const Peer = struct {
     outgoing_head: usize = 0,
     outgoing_fds: [wire.max_fds_out]Fd = undefined,
     outgoing_fd_count: usize = 0,
-    serial: u32 = 0,
     terminal: bool = false,
 
     /// Validate and consume a caller-owned connected Unix stream. Every peer
     /// of one display borrows the same stable resource sequence until close.
-    pub fn adopt(source: *Fd, allocator: std.mem.Allocator, sequence: *ResourceSequence, limits: Limits) !Peer {
+    pub fn adopt(source: *Fd, allocator: std.mem.Allocator, sequence: *DisplaySequence, limits: Limits) !Peer {
         if (limits.client_objects < 2 or limits.client_objects > Id.server_start or
             limits.server_objects > @as(usize, std.math.maxInt(u32) - Id.server_start) + 1 or limits.globals == 0 or limits.outgoing_bytes < wire.max_message_size)
             return error.InvalidLimits;
         try socket.validate(source.*);
-        var peer: Peer = .{ .fd = source.*, .allocator = allocator, .resource_sequence = sequence, .limits = limits };
+        var peer: Peer = .{ .fd = source.*, .allocator = allocator, .sequence = sequence, .limits = limits };
         errdefer peer.freeStorage();
         try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
         try peer.registerGlobal(Global.init(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest }));
@@ -437,8 +443,8 @@ pub const Peer = struct {
 
     fn requestHandler(comptime T: type, comptime Context: type, comptime handler: anytype) Handler {
         return struct {
-            fn dispatchRequest(p: *Peer, object: Id, ver: u32, opcode: u16, payload: []const u8, fds: []const Fd, raw: ?*anyopaque) anyerror!void {
-                const request = T.Request.decode(opcode, ver, payload, fds) catch return p.refuse(object, 1, "invalid arguments");
+            fn dispatchRequest(p: *Peer, object: Id, opcode: u16, args: []const protocol.Arg, raw: ?*anyopaque) anyerror!void {
+                const request = T.Request.fromArgs(opcode, args) catch return p.refuse(object, 1, "invalid arguments");
                 if (comptime Context == @TypeOf(null)) return handler(p, object, request);
                 return handler(p, object, @as(Context, @ptrCast(@alignCast(raw.?))), request);
             }
@@ -467,7 +473,7 @@ pub const Peer = struct {
 
     fn newLive(peer: *Peer, iface: *const protocol.Interface, version: u32, implementation: Implementation) !Live {
         std.debug.assert(version > 0 and version <= iface.version);
-        const stamp = try peer.resource_sequence.?.next();
+        const stamp = try peer.sequence.?.nextResource();
         return .{
             .resource = .{ .interface = iface, .version = version, .stamp = stamp },
             .implementation = implementation,
@@ -757,6 +763,21 @@ pub const Peer = struct {
             }
             const payload = peer.incoming[wire.header_size..h.size];
             const fds = peer.incoming_fds[0..fd_count];
+            var storage: [wire.max_args]protocol.Arg = undefined;
+            const args = storage[0..spec.args.len];
+            wire.decodeArgs(payload, spec.args, fds, args) catch return peer.refuse(h.object, 1, "invalid arguments");
+            // Ordinary object references must name a live object of the
+            // declared interface before the semantic handler can run.
+            for (args, spec.args) |arg, arg_spec| switch (arg) {
+                .object => |id| {
+                    if (id == .null) continue;
+                    const target = peer.resource(id) orelse return peer.refuse(h.object, 0, "unknown object argument");
+                    if (arg_spec.interface) |expected| if (!protocol.request.interfaceMatches(target.interface, expected))
+                        return peer.refuse(h.object, 0, "wrong object interface");
+                },
+                .new_id => |id| if (!try peer.validateNew(id)) return,
+                else => {},
+            };
             {
                 peer.dispatching = true;
                 peer.active_fd_count = fd_count;
@@ -766,7 +787,7 @@ pub const Peer = struct {
                     peer.active_fd_count = 0;
                     peer.active_destructor = null;
                 }
-                try live.implementation.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.implementation.context);
+                try live.implementation.handler(peer, h.object, h.opcode, args, live.implementation.context);
             }
             if (!peer.terminal) peer.finishRequestFds(fd_count);
             peer.incoming_len -= h.size;
@@ -779,8 +800,7 @@ pub const Peer = struct {
             .sync => |sync| {
                 const id = sync.callback;
                 if (try peer.admitResource(id, wl.Callback, 1, null, .{ .request = callbackRequest })) {
-                    peer.serial +%= 1;
-                    try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
+                    try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.sequence.?.nextSerial() }});
                     try peer.retire(id);
                 }
             },
