@@ -110,6 +110,9 @@ pub const Global = struct {
     }
 };
 
+// The live slot is already fenced, but the original occurrence may still
+// be an event argument during its own synchronous domain destructor.
+const Retirement = struct { previous: ?*Retirement, id: Id, resource: Resource };
 const Announcement = struct { global: Global, removed: bool = false };
 const DescriptorMark = struct { end: usize, fds: usize };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
@@ -168,6 +171,8 @@ pub const Peer = struct {
     active_destructor: ?protocol.Handle = null,
     outgoing: std.ArrayList(u8) = .empty,
     outgoing_head: usize = 0,
+    reserved_output: usize = 0,
+    retirement: ?*Retirement = null,
     outgoing_fds: std.ArrayList(Fd) = .empty,
     outgoing_fd_head: usize = 0,
     outgoing_marks: std.ArrayList(DescriptorMark) = .empty,
@@ -261,7 +266,7 @@ pub const Peer = struct {
 
     pub fn close(peer: *Peer) void {
         if (peer.closing) return;
-        if (peer.dispatching) {
+        if (peer.dispatching or peer.retirement != null) {
             peer.requestClose();
             return;
         }
@@ -400,14 +405,15 @@ pub const Peer = struct {
 
     fn reserveOutput(peer: *Peer, bytes: usize) !void {
         const queued = peer.outgoing.items.len - peer.outgoing_head;
-        if (bytes > peer.limits.outgoing_bytes - queued) return error.OutputCapacity;
-        if (peer.outgoing_head > 0 and bytes > peer.outgoing.capacity - peer.outgoing.items.len) {
+        const additional = std.math.add(usize, bytes, peer.reserved_output) catch return error.OutputCapacity;
+        if (additional > peer.limits.outgoing_bytes - queued) return error.OutputCapacity;
+        if (peer.outgoing_head > 0 and additional > peer.outgoing.capacity - peer.outgoing.items.len) {
             std.mem.copyForwards(u8, peer.outgoing.items[0..queued], peer.outgoing.items[peer.outgoing_head..]);
             peer.outgoing.shrinkRetainingCapacity(queued);
             for (peer.outgoing_marks.items[peer.outgoing_mark_head..]) |*mark| mark.end -= peer.outgoing_head;
             peer.outgoing_head = 0;
         }
-        try protocol.bounded.reserve(&peer.outgoing, peer.allocator.?, bytes, peer.limits.outgoing_bytes);
+        try protocol.bounded.reserve(&peer.outgoing, peer.allocator.?, additional, peer.limits.outgoing_bytes);
     }
 
     fn reserveDescriptors(peer: *Peer, count: usize) !void {
@@ -459,7 +465,7 @@ pub const Peer = struct {
     /// Flush only already queued events, without consuming new requests.
     /// The caller must be outside its borrowed dispatch callback.
     pub fn flushOutgoing(peer: *Peer) !void {
-        if (peer.dispatching) return error.Reentrant;
+        if (peer.dispatching or peer.retirement != null) return error.Reentrant;
         if (peer.writable()) try peer.flush();
     }
 
@@ -568,6 +574,24 @@ pub const Peer = struct {
         const live = peer.resource(id) orelse return null;
         if (!protocol.request.interfaceMatches(live.interface, &T.interface)) return null;
         return .{ .id = id, .stamp = live.stamp };
+    }
+
+    /// Resolve an exact occurrence only as an outgoing event argument.
+    /// Retiring resources have no request, receiver or context authority;
+    /// their own synchronous destructor may still name them before delete_id.
+    pub fn resolveEventTarget(peer: *const Peer, handle: protocol.Handle, comptime T: type) ?T {
+        const target = peer.eventTarget(handle) orelse return null;
+        if (!protocol.request.interfaceMatches(target.interface, &T.interface)) return null;
+        return .{ .id = handle.id, .stamp = handle.stamp };
+    }
+
+    fn eventTarget(peer: *const Peer, handle: protocol.Handle) ?Resource {
+        if (peer.resource(handle.id)) |target| if (target.stamp == handle.stamp) return target;
+        var cursor = peer.retirement;
+        while (cursor) |entry| : (cursor = entry.previous) {
+            if (entry.id == handle.id and entry.resource.stamp == handle.stamp) return entry.resource;
+        }
+        return null;
     }
 
     /// Borrow the typed context of this exact implementation, not merely any
@@ -910,8 +934,7 @@ pub const Peer = struct {
                     if (handle.id == .null) {
                         if (handle.stamp != 0 or !arg_spec.nullable) return error.InvalidResource;
                     } else {
-                        const target_resource = peer.resource(handle.id) orelse return error.InvalidResource;
-                        if (target_resource.stamp != handle.stamp) return error.InvalidResource;
+                        const target_resource = peer.eventTarget(handle) orelse return error.InvalidResource;
                         if (arg_spec.interface) |expected| if (!protocol.request.interfaceMatches(target_resource.interface, expected))
                             return error.InvalidResource;
                     }
@@ -973,10 +996,24 @@ pub const Peer = struct {
 
     fn retire(peer: *Peer, id: Id) !void {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
-        if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
-        peer.resourceSlot(id).?.* = if (id.isServer() and !peer.writable()) .vacant else .retiring;
+        const deletion_bytes: usize = if (id.isServer()) 0 else wire.header_size + 4;
+        // Reserve the terminal ID message before committing semantic retirement.
+        // Other reentrant events cannot consume this space.
+        if (deletion_bytes != 0) try peer.reserveOutput(deletion_bytes);
+        peer.reserved_output += deletion_bytes;
+        var retirement: Retirement = .{ .previous = peer.retirement, .id = id, .resource = live.resource };
+        peer.retirement = &retirement;
+        peer.resourceSlot(id).?.* = .retiring;
         peer.trace(.{ .retired = .{ .handle = .{ .id = id, .stamp = live.resource.stamp }, .reason = .retired } });
         if (live.implementation.destroy) |destroy| destroy(peer, id, live.resource, live.implementation.context, .retired);
+        peer.retirement = retirement.previous;
+        peer.reserved_output -= deletion_bytes;
+        if (deletion_bytes != 0) {
+            // Exactly ordered after role cleanup, including terminal focus leave.
+            try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
+        } else if (!peer.writable()) {
+            peer.resourceSlot(id).?.* = .vacant;
+        }
     }
 
     /// Consume one complete request at a time. Incomplete messages retain

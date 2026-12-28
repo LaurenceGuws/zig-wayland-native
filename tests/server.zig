@@ -1870,3 +1870,77 @@ test "unsupported negotiated core request reports exact display invalid_method" 
     try equal(@as(u32, 1), conn.protocolError().?.code);
     try equal(@as(usize, 0), probe.calls);
 }
+
+test "surface retirement fences requests and orders exact pointer leave before delete_id" {
+    const Probe = struct {
+        compositor_name: u32 = 0,
+        seat_name: u32 = 0,
+        pointer: ?wl.Pointer = null,
+        leaves: usize = 0,
+        retired: bool = false,
+        fn registry(self: *@This(), _: *Connection, _: wl.Registry, event: wl.Registry.Event) !void {
+            if (event != .global) return;
+            if (std.mem.eql(u8, event.global.interface, wl.Compositor.interface.name)) self.compositor_name = event.global.name;
+            if (std.mem.eql(u8, event.global.interface, wl.Seat.interface.name)) self.seat_name = event.global.name;
+        }
+        fn compositor(peer: *server.Peer, parent: protocol.ObjectId, self: *@This(), request: wl.Compositor.Request) !void {
+            switch (request) {
+                .create_surface => |r| try expect(try peer.admitResource(r.id, wl.Surface, peer.resource(parent).?.version, self, .{ .request = surfaceRequest, .destroy = surfaceRetired })),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn seat(peer: *server.Peer, parent: protocol.ObjectId, self: *@This(), request: wl.Seat.Request) !void {
+            switch (request) {
+                .get_pointer => |r| {
+                    try expect(try peer.admitResource(r.id, wl.Pointer, peer.resource(parent).?.version, self, .{ .request = pointerRequest }));
+                    self.pointer = peer.resolve(r.id, wl.Pointer).?;
+                },
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn pointerRequest(_: *server.Peer, _: protocol.ObjectId, _: *@This(), _: wl.Pointer.Request) !void {
+            return error.UnexpectedRequest;
+        }
+        fn surfaceRequest(peer: *server.Peer, id: protocol.ObjectId, _: *@This(), request: wl.Surface.Request) !void {
+            if (request != .destroy) return error.UnexpectedRequest;
+            try peer.retireResource(id, peer.resource(id).?.stamp);
+        }
+        fn surfaceRetired(peer: *server.Peer, id: protocol.ObjectId, resource: server.Resource, self: *@This(), reason: server.DestroyReason) void {
+            if (reason != .retired) return;
+            std.debug.assert(peer.resource(id) == null);
+            const handle: protocol.Handle = .{ .id = id, .stamp = resource.stamp };
+            const surface = peer.resolveEventTarget(handle, wl.Surface).?;
+            self.pointer.?.sendLeave(peer, 7, surface) catch unreachable;
+            self.retired = true;
+        }
+        fn pointerEvent(self: *@This(), _: *Connection, _: wl.Pointer, event: wl.Pointer.Event) !void {
+            if (event != .leave or event.leave.serial != 7) return error.UnexpectedEvent;
+            self.leaves += 1;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var sockets = try pair();
+    var peer = try server.Peer.adopt(&sockets[1], testing.allocator, &sequence, .{});
+    defer peer.close();
+    var probe: Probe = .{};
+    try peer.registerGlobal(server.Global.init(10, wl.Compositor, 6, &probe, .{ .request = Probe.compositor }));
+    try peer.registerGlobal(server.Global.init(11, wl.Seat, 7, &probe, .{ .request = Probe.seat }));
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, sockets[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const session = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = session.display().stamp }).getRegistry(session);
+    try conn.setListener(registry, &probe, Probe.registry);
+    try pump(&peer, conn);
+    const compositor = try registry.bind(session, probe.compositor_name, wl.Compositor, 6);
+    const seat = try registry.bind(session, probe.seat_name, wl.Seat, 7);
+    const pointer = try seat.getPointer(session);
+    try conn.setListener(pointer, &probe, Probe.pointerEvent);
+    const surface = try compositor.createSurface(session);
+    try pump(&peer, conn);
+    const original = peer.resolve(surface.id, wl.Surface).?;
+    try surface.destroy(session);
+    try pump(&peer, conn);
+    try expect(probe.retired and probe.leaves == 1);
+    try expect(peer.resolveEventTarget(protocol.handle(original), wl.Surface) == null);
+}

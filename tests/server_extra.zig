@@ -287,7 +287,7 @@ test "exact native admission fault observes real no-memory and disconnects only 
     try std.testing.expectEqual(@as(i32, -1), peer.fd);
 }
 
-test "native transport trace records queued done before delete and retired exact occurrence" {
+test "native transport trace records queued done before exact retirement and delete" {
     const Observer = struct {
         sequence: [3]u8 = .{ 0, 0, 0 },
         count: usize = 0,
@@ -320,6 +320,6 @@ test "native transport trace records queued done before delete and retired exact
     try std.testing.expectEqual(@as(usize, request.len), linux.write(fds[0], &request, request.len));
     try peer.turn();
     try std.testing.expectEqual(@as(usize, 3), observer.count);
-    try std.testing.expectEqual([3]u8{ 1, 2, 3 }, observer.sequence);
+    try std.testing.expectEqual([3]u8{ 1, 3, 2 }, observer.sequence);
     try std.testing.expect(peer.resource(@fromBackingInt(2)) == null);
 }
