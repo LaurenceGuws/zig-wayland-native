@@ -112,6 +112,20 @@ pub const Global = struct {
 const Announcement = struct { global: Global, removed: bool = false };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
+/// The display's current authorization for a global. A bind rechecks this
+/// policy even if the original announcement preceded a revocation.
+pub const GlobalFilter = struct {
+    context: *anyopaque,
+    visible: *const fn (*const Peer, u32, *const protocol.Interface, *anyopaque) bool,
+};
+
+/// One display-owned notification before this peer retires its resources.
+/// The peer is already disconnected for all authority checks at callback entry.
+pub const CloseObserver = struct {
+    context: *anyopaque,
+    notify: *const fn (*Peer, *anyopaque) void,
+};
+
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
 pub const Peer = struct {
@@ -124,6 +138,8 @@ pub const Peer = struct {
     globals: std.ArrayList(Announcement) = .empty,
     highest_global_name: u32 = 0,
     registry_started: bool = false,
+    global_filter: ?GlobalFilter = null,
+    close_observer: ?CloseObserver = null,
     dispatching: bool = false,
     closing: bool = false,
     close_requested: bool = false,
@@ -171,6 +187,10 @@ pub const Peer = struct {
         }
         peer.closing = true;
         peer.terminal = true;
+        if (peer.close_observer) |observer| {
+            peer.close_observer = null;
+            observer.notify(peer, observer.context);
+        }
         // Make each occurrence unavailable before its cleanup callback.
         peer.closeResources(peer.client_resources.items, 0);
         peer.closeResources(peer.server_resources.items, Id.server_start);
@@ -199,6 +219,30 @@ pub const Peer = struct {
             peer.globals.deinit(allocator);
             peer.outgoing.deinit(allocator);
         }
+    }
+
+    /// True only while this peer can still grant fresh protocol authority.
+    pub fn connected(peer: *const Peer) bool {
+        return peer.fd >= 0 and !peer.terminal;
+    }
+
+    /// Install the display's filter before exposing a peer's registry.
+    pub fn setGlobalFilter(peer: *Peer, filter: GlobalFilter) !void {
+        if (!peer.connected()) return error.ConnectionClosed;
+        if (peer.registry_started or peer.dispatching or peer.global_filter != null) return error.RegistryStarted;
+        peer.global_filter = filter;
+    }
+
+    /// Install the sole display close observer before dispatch begins.
+    pub fn observeClose(peer: *Peer, observer: CloseObserver) !void {
+        if (!peer.connected()) return error.ConnectionClosed;
+        if (peer.registry_started or peer.dispatching or peer.close_observer != null) return error.RegistryStarted;
+        peer.close_observer = observer;
+    }
+
+    fn permitsGlobal(peer: *const Peer, global: Global) bool {
+        const filter = peer.global_filter orelse return true;
+        return filter.visible(peer, global.name, global.interface, filter.context);
     }
 
     /// The caller owns authorization policy; only kernel-authenticated Unix
@@ -531,6 +575,7 @@ pub const Peer = struct {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching) return error.Reentrant;
         if (global.name <= peer.highest_global_name or global.version == 0 or global.version > global.interface.version) return error.InvalidGlobal;
+        if (!peer.permitsGlobal(global)) return error.GlobalHidden;
         if (peer.globals.items.len == peer.limits.globals) return error.GlobalLimit;
         const args: []const protocol.Arg = &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } };
         try peer.reserveRegistryEvent(0, args);
@@ -809,8 +854,8 @@ pub const Peer = struct {
                 if (try peer.admitResource(id, wl.Registry, 1, null, .{ .request = registryRequest })) {
                     peer.registry_started = true;
                     for (peer.globals.items) |announcement| {
-                        if (announcement.removed) continue;
                         const global = announcement.global;
+                        if (announcement.removed or !peer.permitsGlobal(global)) continue;
                         try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
                     }
                 }
@@ -827,7 +872,7 @@ pub const Peer = struct {
         const global = for (peer.globals.items) |candidate| {
             if (candidate.global.name == bind.name and std.mem.eql(u8, candidate.global.interface.name, bind.id.interface)) break candidate.global;
         } else return peer.refuse(object, 0, "unknown global or version");
-        if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
+        if (!peer.permitsGlobal(global) or bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
         const id = bind.id.id;
         if (!try peer.validateNew(id)) return;
         try peer.install(id, global.interface, bind.id.version, global.implementation);

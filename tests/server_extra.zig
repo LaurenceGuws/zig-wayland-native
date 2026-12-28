@@ -158,3 +158,75 @@ test "per-bind context identity and an inert resource preserve the wire occurren
     try pump(&peer, conn);
     try std.testing.expect(factory.bindings[1].destroyed and factory.bindings[1].requests == 1);
 }
+
+test "revoked global bind and peer-close notification precede actual resource retirement" {
+    const Policy = struct {
+        visible: bool = true,
+        bindings: usize = 0,
+        closes: usize = 0,
+        disconnected_before_resources: bool = false,
+        retired_after_close: bool = false,
+
+        fn filter(_: *const server.Peer, _: u32, iface: *const protocol.Interface, raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return iface != &Dmabuf.interface or self.visible;
+        }
+
+        fn onClose(peer: *server.Peer, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.closes += 1;
+            self.disconnected_before_resources = !peer.connected() and self.bindings == 1;
+        }
+
+        fn bound(_: *server.Peer, _: protocol.ObjectId, _: u32, self: *@This()) !void {
+            self.bindings += 1;
+        }
+
+        fn request(_: *server.Peer, _: protocol.ObjectId, _: *@This(), _: Dmabuf.Request) !void {
+            return error.UnexpectedRequest;
+        }
+
+        fn destroy(_: *server.Peer, _: protocol.ObjectId, _: server.Resource, self: *@This(), reason: server.DestroyReason) void {
+            self.retired_after_close = reason == .disconnected and self.closes == 1 and self.disconnected_before_resources;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
+    defer peer.close();
+    var policy: Policy = .{};
+    try peer.setGlobalFilter(.{ .context = &policy, .visible = Policy.filter });
+    try peer.observeClose(.{ .context = &policy, .notify = Policy.onClose });
+    const global = server.Global.init(9, Dmabuf, 3, &policy, .{ .request = Policy.request, .bound = Policy.bound, .destroy = Policy.destroy });
+    try peer.registerGlobal(global);
+    const owner = try client.TestOwner.fromFd(std.testing.allocator, std.testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const s = conn.requests();
+    const display: wl.Display = .{ .id = .display, .stamp = s.display().stamp };
+    const registry = try display.getRegistry(s);
+    var trace: Trace = .{};
+    try conn.setListener(registry, &trace, Trace.registry);
+    try pump(&peer, conn);
+    _ = try registry.bind(s, trace.name, Dmabuf, 2);
+    try pump(&peer, conn);
+    try std.testing.expectEqual(@as(usize, 1), policy.bindings);
+    policy.visible = false;
+    const later = try display.getRegistry(s);
+    var later_trace: Trace = .{};
+    try conn.setListener(later, &later_trace, Trace.registry);
+    try pump(&peer, conn);
+    try std.testing.expectEqual(@as(u32, 0), later_trace.name);
+    // The client legitimately remembers its original advertisement, but the
+    // display has withdrawn authorization in the meantime.
+    _ = try registry.bind(s, trace.name, Dmabuf, 2);
+    try conn.flush();
+    try peer.turn();
+    try peer.turn();
+    _ = try conn.readSome();
+    try std.testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try std.testing.expectEqual(@as(usize, 1), policy.bindings);
+    try std.testing.expectEqual(@as(usize, 1), policy.closes);
+    try std.testing.expect(policy.disconnected_before_resources and policy.retired_after_close);
+}
