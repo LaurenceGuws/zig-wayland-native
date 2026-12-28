@@ -113,24 +113,13 @@ fn presentModule(
 /// its consumer. Core resource identity and authored extensions must share
 /// this single generated module, just like the presenter.
 pub fn addServer(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module) *std.Build.Module {
-    const protocol = wayland_dep.module("protocol");
-    const socket = socketModule(b, wayland_dep.path("src/socket.zig"), protocol, protocols.resolved_target, protocols.optimize);
-    return serverModule(b, wayland_dep.path("src/server/root.zig"), protocol, socket, protocols);
-}
-
-fn socketModule(
-    b: *std.Build,
-    root: std.Build.LazyPath,
-    protocol: *std.Build.Module,
-    target: ?std.Build.ResolvedTarget,
-    optimize: ?std.builtin.OptimizeMode,
-) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = root,
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "protocol", .module = protocol }},
-    });
+    return serverModule(
+        b,
+        wayland_dep.path("src/server/root.zig"),
+        wayland_dep.module("protocol"),
+        wayland_dep.module("socket"),
+        protocols,
+    );
 }
 
 fn serverModule(
@@ -197,7 +186,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const socket = socketModule(b, b.path("src/socket.zig"), protocol, target, optimize);
+    // The client and server must import this exact same module instance
+    // when embedded in one consumer; Zig rejects duplicate file ownership.
+    const socket = b.addModule("socket", .{
+        .root_source_file = b.path("src/socket.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol }},
+    });
     const client = b.addModule("client", .{
         .root_source_file = b.path("src/client/root.zig"),
         .target = target,
