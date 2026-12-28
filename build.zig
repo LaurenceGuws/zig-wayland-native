@@ -109,6 +109,49 @@ fn presentModule(
     });
 }
 
+/// Wire the server transport to exactly the protocol bindings supplied by
+/// its consumer. Core resource identity and authored extensions must share
+/// this single generated module, just like the presenter.
+pub fn addServer(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module) *std.Build.Module {
+    const protocol = wayland_dep.module("protocol");
+    const socket = socketModule(b, wayland_dep.path("src/socket.zig"), protocol, protocols.resolved_target, protocols.optimize);
+    return serverModule(b, wayland_dep.path("src/server/root.zig"), protocol, socket, protocols);
+}
+
+fn socketModule(
+    b: *std.Build,
+    root: std.Build.LazyPath,
+    protocol: *std.Build.Module,
+    target: ?std.Build.ResolvedTarget,
+    optimize: ?std.builtin.OptimizeMode,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = root,
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol }},
+    });
+}
+
+fn serverModule(
+    b: *std.Build,
+    root: std.Build.LazyPath,
+    protocol: *std.Build.Module,
+    socket: *std.Build.Module,
+    protocols: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = root,
+        .target = protocols.resolved_target,
+        .optimize = protocols.optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "wayland-protocols", .module = protocols },
+            .{ .name = "socket", .module = socket },
+        },
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -154,12 +197,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const socket = b.createModule(.{
-        .root_source_file = b.path("src/socket.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "protocol", .module = protocol }},
-    });
+    const socket = socketModule(b, b.path("src/socket.zig"), protocol, target, optimize);
     const client = b.addModule("client", .{
         .root_source_file = b.path("src/client/root.zig"),
         .target = target,
@@ -209,16 +247,24 @@ pub fn build(b: *std.Build) void {
     const minimal_bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
     const present_minimal = presentModule(b, b.path("src/present/root.zig"), protocol, client, minimal_bindings);
 
-    const server = b.addModule("server", .{
-        .root_source_file = b.path("src/server/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "protocol", .module = protocol },
-            .{ .name = "wayland-protocols", .module = minimal_bindings },
-            .{ .name = "socket", .module = socket },
-        },
+    const server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, minimal_bindings);
+    const extended_server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, bindings);
+    const extended_server_tests = b.addTest(.{
+        .use_llvm = true,
+        .use_lld = false,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/server_extra.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = protocol },
+                .{ .name = "client", .module = client },
+                .{ .name = "server", .module = extended_server },
+                .{ .name = "wayland-protocols", .module = bindings },
+            },
+        }),
     });
+    const run_extended_server_tests = b.addRunArtifact(extended_server_tests);
     const server_tests = b.addTest(.{
         .use_llvm = true,
         .use_lld = false,
@@ -235,7 +281,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_server_tests = b.addRunArtifact(server_tests);
-    b.step("test-server", "Run experimental private server tests").dependOn(&run_server_tests.step);
+    const server_step = b.step("test-server", "Run private server transport tests");
+    server_step.dependOn(&run_server_tests.step);
+    server_step.dependOn(&run_extended_server_tests.step);
     // Independent system reference is explicitly opt-in; no system Wayland
     // library is needed for the server module or ordinary tests.
     const system_client_abi = b.addTranslateC(.{
@@ -266,6 +314,8 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Compile everything without running it");
     test_step.dependOn(&run_server_tests.step);
     check_step.dependOn(&server_tests.step);
+    test_step.dependOn(&run_extended_server_tests.step);
+    check_step.dependOn(&extended_server_tests.step);
 
     for ([_]*std.Build.Module{ scanner, protocol, client, present, present_minimal }) |module| {
         const t = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = module });

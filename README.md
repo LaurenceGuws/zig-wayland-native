@@ -21,15 +21,15 @@ its own revision.
 
 The package is named `wayland` and exports `scanner`, which the build runs;
 `protocol`, which needs nothing but the standard library; `client`, which
-builds on `protocol`; and an experimental `server`. The `present` module
-is built against the consumer's own bindings.
+builds on `protocol`. The `server` and `present` modules are built
+against the consumer's own bindings.
 
 | Module | Depends on | What it does |
 | --- | --- | --- |
 | `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
 | `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
 | `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
-| `server` | `protocol` and generated core metadata | Experimental private connected-peer display and registry role. Linux only |
+| `server` | `protocol` and the consumer's bindings | Connected-peer display and registry transport. Linux only |
 | `present` | `client` and the consumer's bindings | Buffers — in shared memory, or dma-bufs from a GPU allocator — that are never handed out while the compositor holds them; a presenter that puts them on a `wl_surface` at the pace of its frame callbacks, with explicit sync if asked; and linux-dmabuf feedback. Linux only |
 
 The bindings the scanner generates are one more module, built in the
@@ -53,6 +53,15 @@ ownership or perform I/O.
 ## Experimental server
 
 The `server` module is a separate Linux-only role, **not a compositor**.
+Build it from the exact same generated protocol module used by the consumer:
+
+```zig
+const server = wayland.addServer(b, wayland_dep, protocols);
+exe.root_module.addImport("wayland-server", server);
+```
+
+Core resources and extension resources share interface identity; no second set
+of generated bindings is embedded in the server.
 It takes exclusive ownership of a connected Unix stream explicitly supplied
 by its caller (`server.Peer.adopt(source, allocator, limits)`). `server.Listener.open` binds an explicitly
 named local Unix path in the caller's trusted runtime directory; it refuses
