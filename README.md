@@ -69,11 +69,14 @@ registry is exposed. The actual interface, advertised version, typed request
 handler and optional bind callback form the registration; a bind installs the
 negotiated resource before invoking the callback. A context is a caller-owned
 stable pointer borrowed for the peer lifetime, absent for handlers that do
-not need one. Child resources use `admitResource`, and scalar-only events and
+not need one. Child resources use `admitResource`; checked events and
 explicit retirement use `sendEvent` and `retireResource` with the exact occurrence
-stamp. Event descriptors and object-bearing events are not yet admitted by
-this API. Context destruction on disconnect, dynamic global removal and
-server-created IDs remain to be implemented. Native XDG ping/pong and an
+stamp. Object event arguments refer to exact live stamps. Event descriptors
+use the shared duplicate/move transaction, committed only after capacity and
+argument admission. The client and server use the same nonblocking SCM_RIGHTS
+send operation: a positive send retires the descriptor prefix, an interrupted
+or blocked send transfers nothing. Context destruction on disconnect, dynamic
+global removal and server-created IDs remain to be implemented. Native XDG ping/pong and an
 independent libwayland-client compositor/region actor exercise the same
 registration and dispatch path outside the built-in private fixture roles.
 
@@ -100,8 +103,13 @@ does terminal protocol refusal or disconnect.
 Per peer: at most 28 queued descriptors, eight retained backing slots (even
 after the pool resource is destroyed), 16 MiB per backing and 64 buffers.
 Malformed requests, truncation and surplus descriptors on refusal/disconnect
-are cleaned up. The default peer still rejects unexpected descriptors. No
-FD-bearing event transport or other pixel formats are provided.
+are cleaned up. The default peer rejects descriptors unless explicitly
+configured with `permitRequestDescriptors` before exposing a registry. A
+caller-owned request handler transfers a descriptor only through `takeFd` for
+its current request; unclaimed descriptors close when that request returns.
+Actual native and system clients exercise keyboard keymap descriptor events;
+a saturated private Unix socket proves a blocked send retains ownership
+until disconnect. No additional SHM pixel formats are provided.
 
 The same private entry advertises `wl_compositor` version 1 for
 `wl_surface` creation, attach, commit and destruction only. At most 32 live

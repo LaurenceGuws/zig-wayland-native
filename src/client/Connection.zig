@@ -355,12 +355,7 @@ const State = struct {
 
     /// One nonblocking syscall's progress. A positive transfer retires exactly
     /// the byte prefix and all SCM_RIGHTS delivered by that syscall.
-    const Progress = union(enum) {
-        idle,
-        blocked,
-        interrupted,
-        transferred: struct { bytes: usize, fds: usize },
-    };
+    const Progress = socket.Progress;
 
     fn healthy(c: *const State) IoError!void {
         if (c.failure != null or c.session.failure != null) return error.ConnectionFailed;
@@ -378,47 +373,12 @@ const State = struct {
         if (c.dispatching) return error.Reentrant;
         const batch = c.session.pending();
         if (batch.bytes.len == 0) return .idle;
-        const result = c.send(batch.bytes, batch.fds) catch |err| {
+        const result = socket.send(c.claim.fd, batch.bytes, batch.fds) catch |err| {
             c.poison(err);
             return err;
         };
         if (result == .transferred) c.session.consumed(result.transferred.bytes, result.transferred.fds);
         return result;
-    }
-
-    fn send(c: *State, bytes: []const u8, fds: []const Fd) IoError!Progress {
-        var control: [cmsgSpace(protocol.wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
-        var controllen: usize = 0;
-        if (fds.len > 0) {
-            std.debug.assert(fds.len <= protocol.wire.max_fds_out);
-            const header: *linux.cmsghdr = @ptrCast(&control);
-            header.* = .{
-                .len = @sizeOf(linux.cmsghdr) + fds.len * @sizeOf(Fd),
-                .level = linux.SOL.SOCKET,
-                .type = linux.SCM.RIGHTS,
-            };
-            @memcpy(control[@sizeOf(linux.cmsghdr)..][0 .. fds.len * @sizeOf(Fd)], std.mem.sliceAsBytes(fds));
-            controllen = cmsgSpace(fds.len);
-        }
-        const iov: [1]std.posix.iovec_const = .{.{ .base = bytes.ptr, .len = bytes.len }};
-        const msg: linux.msghdr_const = .{
-            .name = null,
-            .namelen = 0,
-            .iov = &iov,
-            .iovlen = 1,
-            .control = if (controllen == 0) null else &control,
-            .controllen = controllen,
-            .flags = 0,
-        };
-        const rc = linux.sendmsg(c.claim.fd, &msg, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT);
-        return switch (linux.errno(rc)) {
-            .SUCCESS => if (rc == 0) error.ConnectionClosed else .{ .transferred = .{ .bytes = rc, .fds = fds.len } },
-            .INTR => .interrupted,
-            .AGAIN => .blocked,
-            .PIPE, .CONNRESET => error.ConnectionClosed,
-            .NOMEM, .NOBUFS => error.OutOfMemory,
-            else => error.Unexpected,
-        };
     }
 
     // -- receiving ---------------------------------------------------------------
@@ -439,7 +399,7 @@ const State = struct {
         if (remaining == 0) return error.CapacityExceeded;
         const buf = try c.session.readable(@min(4096, remaining));
         var iov: [1]std.posix.iovec = .{.{ .base = buf.ptr, .len = buf.len }};
-        var control: [cmsgSpace(protocol.wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        var control: [socket.cmsgSpace(protocol.wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var msg: linux.msghdr = .{
             .name = null,
             .namelen = 0,
@@ -678,9 +638,5 @@ const State = struct {
     fn closeDiscarded(c: *State) void {
         for (c.session.discardedFds()) |fd| _ = linux.close(fd);
         c.session.clearDiscardedFds();
-    }
-
-    fn cmsgSpace(fds: usize) usize {
-        return @sizeOf(linux.cmsghdr) + std.mem.alignForward(usize, fds * @sizeOf(Fd), @alignOf(linux.cmsghdr));
     }
 };

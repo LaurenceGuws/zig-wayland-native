@@ -484,50 +484,26 @@ pub fn ownsDescriptor(s: *const Session, fd: Fd) bool {
         std.mem.indexOfScalar(Fd, s.discardedFds(), fd) != null;
 }
 
+fn claimedDescriptor(context: *anyopaque, fd: Fd) bool {
+    const s: *Session = @ptrCast(@alignCast(context));
+    return s.ownsDescriptor(fd);
+}
+
 noinline fn prepareOutgoing(s: *Session, sources: []const send_fd.SendFd) send_fd.Error!void {
     if (s.fd_ops == null) {
         for (sources) |source| if (source != .fixture) return error.DescriptorPolicy;
         for (sources) |source| s.out_fds.appendAssumeCapacity(source.fixture);
         return;
     }
-    const ops = s.fd_ops.?;
-    // Validate every move before making copies. No raw alias of an
-    // already queued owner, and no two sources may share a moved fd.
-    for (sources, 0..) |source, i| {
-        if (source == .fixture) return error.DescriptorPolicy;
-        const fd = source.number();
-        if (fd < 0) return error.InvalidDescriptor;
-        const claimed = if (ops.claimed) |check|
-            check(ops.claim_context.?, fd)
-        else
-            fd == ops.protected_fd or s.ownsDescriptor(fd);
-        if (claimed) return error.DescriptorAliased;
-        // For multiple sources, validate before duplicating any. Otherwise
-        // a dup could reuse a number which was invalid at entry.
-        if (source == .move or sources.len > 1) try ops.validate(fd, source == .move);
-        if (source == .move) {
-            for (sources, 0..) |other, j| {
-                if (j != i and fd == other.number()) return error.DescriptorAliased;
-            }
-        }
+    var ops = s.fd_ops.?;
+    if (ops.claimed == null) {
+        ops.claim_context = s;
+        ops.claimed = claimedDescriptor;
     }
     var prepared: [wire.max_fds_out]Fd = undefined;
-    var count: usize = 0;
-    errdefer for (sources[0..count], prepared[0..count]) |source, fd| {
-        if (source == .duplicate) ops.close(fd);
-    };
-    for (sources) |source| {
-        prepared[count] = switch (source) {
-            .duplicate => |fd| try ops.duplicate(fd),
-            .move => |slot| slot.*,
-            .fixture => unreachable,
-        };
-        count += 1;
-    }
-    s.out_fds.appendSliceAssumeCapacity(prepared[0..count]);
-    for (sources) |source| if (source == .move) {
-        source.move.* = -1;
-    };
+    try send_fd.prepare(ops, sources, prepared[0..sources.len]);
+    s.out_fds.appendSliceAssumeCapacity(prepared[0..sources.len]);
+    send_fd.commitMoves(sources);
 }
 
 inline fn reserveRequest(s: *Session, size: usize, fd_count: usize) RequestError!void {

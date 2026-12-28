@@ -107,13 +107,16 @@ pub const Peer = struct {
     incoming_len: usize = 0,
     incoming_fds: [wire.max_fds_out]Fd = undefined,
     incoming_fd_count: usize = 0,
-    shm_pools: bool = false,
+    allow_request_fds: bool = false,
+    active_fd_count: usize = 0,
     pools: [pool_limit]?Pool = @splat(null),
     buffers: [buffer_limit]?Buffer = @splat(null),
     surfaces: [surface_limit]?Surface = @splat(null),
     outgoing: [wire.max_message_size * 2]u8 = undefined,
     outgoing_len: usize = 0,
     outgoing_head: usize = 0,
+    outgoing_fds: [wire.max_fds_out]Fd = undefined,
+    outgoing_fd_count: usize = 0,
     serial: u32 = 0,
     terminal: bool = false,
 
@@ -131,19 +134,22 @@ pub const Peer = struct {
     pub fn adoptShmPools(source: *Fd) !Peer {
         var peer = try adopt(source);
         errdefer peer.close();
-        peer.shm_pools = true;
+        peer.allow_request_fds = true;
         try peer.registerGlobal(shm_name, wl.Shm, 1, null, shmRequest, shmBound);
         try peer.registerGlobal(compositor_name, wl.Compositor, 1, null, compositorRequest, null);
         return peer;
     }
 
     fn discardFds(peer: *Peer) void {
-        for (peer.incoming_fds[0..peer.incoming_fd_count]) |fd| _ = linux.close(fd);
+        for (peer.incoming_fds[0..peer.incoming_fd_count]) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
         peer.incoming_fd_count = 0;
     }
 
     pub fn close(peer: *Peer) void {
         peer.discardFds();
+        for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
         for (peer.pools) |pool| if (pool) |value| value.close();
         if (peer.fd >= 0) _ = linux.close(peer.fd);
         peer.* = .{};
@@ -194,19 +200,20 @@ pub const Peer = struct {
 
     fn flush(peer: *Peer) !void {
         const remaining = peer.outgoing[peer.outgoing_head..peer.outgoing_len];
-        const rc = linux.sendto(peer.fd, remaining.ptr, remaining.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => if (rc == 0) {
-                peer.close();
-                return error.ConnectionClosed;
+        const progress = socket.send(peer.fd, remaining, peer.outgoing_fds[0..peer.outgoing_fd_count]) catch |err| {
+            peer.close();
+            return err;
+        };
+        switch (progress) {
+            .transferred => |sent| {
+                std.debug.assert(sent.fds == peer.outgoing_fd_count);
+                for (peer.outgoing_fds[0..sent.fds]) |fd| _ = linux.close(fd);
+                peer.outgoing_fd_count = 0;
+                peer.outgoing_head += sent.bytes;
             },
-            .AGAIN, .INTR => return,
-            else => {
-                peer.close();
-                return error.ConnectionClosed;
-            },
+            .blocked, .interrupted => return,
+            .idle => unreachable,
         }
-        peer.outgoing_head += rc;
         if (!peer.writable()) {
             peer.outgoing_head = 0;
             peer.outgoing_len = 0;
@@ -229,7 +236,7 @@ pub const Peer = struct {
     /// received descriptors separately from bytes until the schema consumes
     /// them; every excess/truncated or refused descriptor is retired.
     fn receive(peer: *Peer) !void {
-        var control: [std.mem.alignForward(usize, @sizeOf(linux.cmsghdr) + wire.max_fds_out * @sizeOf(Fd), @alignOf(linux.cmsghdr))]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        var control: [socket.cmsgSpace(wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var iov: [1]std.posix.iovec = .{.{ .base = peer.incoming[peer.incoming_len..].ptr, .len = peer.incoming.len - peer.incoming_len }};
         var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
         const rc = linux.recvmsg(peer.fd, &msg, linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT);
@@ -248,7 +255,7 @@ pub const Peer = struct {
                 var n: usize = 0;
                 while (n + @sizeOf(Fd) <= data.len) : (n += @sizeOf(Fd)) {
                     const fd = std.mem.readInt(Fd, data[n..][0..@sizeOf(Fd)], @import("builtin").cpu.arch.endian());
-                    if (!peer.shm_pools or peer.incoming_fd_count == peer.incoming_fds.len) {
+                    if (!peer.allow_request_fds or peer.incoming_fd_count == peer.incoming_fds.len) {
                         _ = linux.close(fd);
                         refused_fds = true;
                     } else {
@@ -365,19 +372,96 @@ pub const Peer = struct {
         peer.global_count += 1;
     }
 
-    /// Queue a scalar event for the exact still-live occurrence, not an ID
-    /// reused by another resource. Descriptor and object events are excluded.
-    pub fn sendEvent(peer: *Peer, id: Id, stamp: u64, opcode: u16, args: []const protocol.Arg) !void {
+    /// Allow descriptor-bearing client requests for a configured consumer.
+    /// This is explicit because descriptors can precede their request bytes.
+    pub fn permitRequestDescriptors(peer: *Peer) !void {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (peer.registry_started or peer.dispatching) return error.RegistryStarted;
+        peer.allow_request_fds = true;
+    }
+
+    /// Transfer one exact descriptor from the current request to its owner.
+    /// All unclaimed descriptors are retired when the request returns.
+    pub fn takeFd(peer: *Peer, fd: Fd) !Fd {
+        if (!peer.dispatching or fd < 0 or peer.terminal) return error.InvalidDescriptor;
+        for (peer.incoming_fds[0..peer.active_fd_count]) |*slot| {
+            if (slot.* != fd) continue;
+            slot.* = -1;
+            return fd;
+        }
+        return error.InvalidDescriptor;
+    }
+
+    fn finishRequestFds(peer: *Peer, count: usize) void {
+        for (peer.incoming_fds[0..count]) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
+        peer.incoming_fd_count -= count;
+        std.mem.copyForwards(Fd, peer.incoming_fds[0..peer.incoming_fd_count], peer.incoming_fds[count..][0..peer.incoming_fd_count]);
+    }
+
+    fn claimedDescriptor(context: *anyopaque, fd: Fd) bool {
+        const peer: *Peer = @ptrCast(@alignCast(context));
+        if (std.mem.indexOfScalar(Fd, peer.incoming_fds[0..peer.incoming_fd_count], fd) != null or
+            std.mem.indexOfScalar(Fd, peer.outgoing_fds[0..peer.outgoing_fd_count], fd) != null) return true;
+        for (peer.pools) |pool| if (pool) |owned| {
+            if (owned.fd == fd) return true;
+        };
+        return false;
+    }
+
+    /// Queue an event for the exact still-live occurrence. Descriptor
+    /// authority transfers only after the entire event is admitted. Server
+    /// created IDs remain excluded until their lifecycle is implemented.
+    pub fn sendEvent(peer: *Peer, id: Id, stamp: u64, opcode: u16, args: []const protocol.request.Arg) !void {
         const live = peer.resource(id) orelse return error.InvalidResource;
         if (live.stamp != stamp or peer.terminal) return error.InvalidResource;
         if (opcode >= live.interface.events.len or live.interface.events[opcode].since > live.version) return error.InvalidOpcode;
         const spec = live.interface.events[opcode];
-        if (spec.fdCount() != 0) return error.DescriptorEventUnsupported;
-        for (spec.args) |arg| switch (arg.kind) {
-            .object, .new_id => return error.ObjectEventUnsupported,
-            else => {},
-        };
-        try peer.emit(id, live.interface, opcode, args);
+        if (spec.args.len != args.len or args.len > wire.max_args) return error.InvalidArgument;
+        const fd_count = spec.fdCount();
+        if (fd_count > peer.outgoing_fds.len - peer.outgoing_fd_count) return error.OutputCapacity;
+        var wire_args: [wire.max_args]protocol.Arg = undefined;
+        var sources: [wire.max_fds_out]protocol.SendFd = undefined;
+        var next_fd: usize = 0;
+        for (spec.args, args, wire_args[0..args.len]) |arg_spec, arg, *value| {
+            if (arg_spec.kind != std.meta.activeTag(arg)) return error.InvalidArgument;
+            value.* = switch (arg) {
+                .int => |v| .{ .int = v },
+                .uint => |v| .{ .uint = v },
+                .fixed => |v| .{ .fixed = v },
+                .string => |v| .{ .string = v },
+                .array => |v| .{ .array = v },
+                .object => |handle| blk: {
+                    if (handle.id == .null) {
+                        if (handle.stamp != 0 or !arg_spec.nullable) return error.InvalidResource;
+                    } else {
+                        const target_resource = peer.resource(handle.id) orelse return error.InvalidResource;
+                        if (target_resource.stamp != handle.stamp) return error.InvalidResource;
+                        if (arg_spec.interface) |expected| if (!protocol.request.interfaceMatches(target_resource.interface, expected))
+                            return error.InvalidResource;
+                    }
+                    break :blk .{ .object = handle.id };
+                },
+                .new_id => return error.ServerObjectUnsupported,
+                .fd => |source| blk: {
+                    sources[next_fd] = source;
+                    next_fd += 1;
+                    break :blk .{ .fd = source.number() };
+                },
+            };
+        }
+        const size = try wire.encodedSize(spec.args, wire_args[0..args.len]);
+        if (size > peer.outgoing.len - peer.outgoing_len) return error.OutputCapacity;
+        var ops = socket.fd_ops;
+        ops.protected_fd = peer.fd;
+        ops.claimed = claimedDescriptor;
+        ops.claim_context = peer;
+        try protocol.send_fd.prepare(ops, sources[0..next_fd], peer.outgoing_fds[peer.outgoing_fd_count..][0..next_fd]);
+        peer.outgoing_fd_count += next_fd;
+        protocol.send_fd.commitMoves(sources[0..next_fd]);
+        wire.encode(peer.outgoing[peer.outgoing_len..][0..size], id, opcode, wire_args[0..args.len]);
+        peer.outgoing_len += size;
     }
 
     pub fn retireResource(peer: *Peer, id: Id, stamp: u64) !void {
@@ -549,15 +633,12 @@ pub const Peer = struct {
         } else return peer.refuse(.display, 2, "pool limit");
         if (!try peer.validateNew(id)) return;
         // No resource or FD transfer before exact request admission checks.
-        std.debug.assert(peer.incoming_fd_count > 0 and peer.incoming_fds[0] == fd);
         const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
         errdefer _ = linux.munmap(memory.ptr, memory.len);
         try peer.installResource(id, wl.ShmPool, 1, null, poolRequest);
-        slot.* = .{ .id = id, .fd = fd, .memory = memory };
-        // Ownership passes from the FIFO to this exact pool once, only after
-        // the mapping and object admission both succeeded.
-        peer.incoming_fd_count -= 1;
-        std.mem.copyForwards(Fd, peer.incoming_fds[0..peer.incoming_fd_count], peer.incoming_fds[1..][0..peer.incoming_fd_count]);
+        // The request owns the borrowed descriptor until mapping and
+        // resource admission succeed; transfer only the exact current FD.
+        slot.* = .{ .id = id, .fd = try peer.takeFd(fd), .memory = memory };
     }
 
     fn resizePool(peer: *Peer, id: Id, size: i32) !void {
@@ -603,9 +684,14 @@ pub const Peer = struct {
             const fds = peer.incoming_fds[0..fd_count];
             {
                 peer.dispatching = true;
-                defer peer.dispatching = false;
+                peer.active_fd_count = fd_count;
+                defer {
+                    peer.dispatching = false;
+                    peer.active_fd_count = 0;
+                }
                 try live.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.context);
             }
+            if (!peer.terminal) peer.finishRequestFds(fd_count);
             peer.incoming_len -= h.size;
             std.mem.copyForwards(u8, peer.incoming[0..peer.incoming_len], peer.incoming[h.size..][0..peer.incoming_len]);
         }

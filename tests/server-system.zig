@@ -11,6 +11,7 @@ const Trace = struct {
     name: u32 = 0,
     shm_name: u32 = 0,
     compositor_name: u32 = 0,
+    seat_name: u32 = 0,
     globals: u32 = 0,
     data: u32 = 0,
     dones: u32 = 0,
@@ -27,6 +28,8 @@ const Trace = struct {
             trace.shm_name = name;
         } else if (std.mem.eql(u8, std.mem.span(interface), "wl_compositor") and version == 1) {
             trace.compositor_name = name;
+        } else if (std.mem.eql(u8, std.mem.span(interface), "wl_seat") and version == 7) {
+            trace.seat_name = name;
         }
     }
     fn removed(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
@@ -481,4 +484,80 @@ test "independent system client exercises caller-owned compositor and region han
     try drive(&peer, display, &trace, 3);
     try equal(@as(usize, 1), external.destroys);
     try expect(peer.resource(id) == null);
+}
+
+test "independent system keyboard receives a real server-owned descriptor" {
+    const External = struct {
+        fd: i32,
+        keymaps: usize = 0,
+        received: [6]u8 = undefined,
+        size: usize = 0,
+        cloexec: bool = false,
+
+        fn seat(peer: *server.Peer, object: Id, t: *@This(), request: wl.Seat.Request) !void {
+            switch (request) {
+                .get_keyboard => |keyboard| {
+                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, peer.resource(object).?.version, t, keyboardRequest));
+                    const stamp = peer.resource(keyboard.id).?.stamp;
+                    try peer.sendEvent(keyboard.id, stamp, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = .{ .duplicate = t.fd } }, .{ .uint = 6 } });
+                },
+                .release => try peer.retireResource(object, peer.resource(object).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn bound(peer: *server.Peer, object: Id, _: u32, _: *@This()) !void {
+            try peer.sendEvent(object, peer.resource(object).?.stamp, 0, &.{.{ .uint = @bitCast(wl.Seat.Capability{ .keyboard = true }) }});
+        }
+        fn keyboardRequest(peer: *server.Peer, object: Id, _: *@This(), request: wl.Keyboard.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(object, peer.resource(object).?.stamp),
+            }
+        }
+        fn caps(_: ?*anyopaque, _: ?*c.struct_wl_seat, _: u32) callconv(.c) void {}
+        fn keymap(context: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, fd: i32, length: u32) callconv(.c) void {
+            const t: *@This() = @ptrCast(@alignCast(context));
+            defer _ = linux.close(fd);
+            if (length != t.received.len) return;
+            const flags = linux.fcntl(fd, linux.F.GETFD, 0);
+            t.cloexec = linux.errno(flags) == .SUCCESS and flags & linux.FD_CLOEXEC != 0;
+            const n = linux.pread(fd, &t.received, t.received.len, 0);
+            if (linux.errno(n) == .SUCCESS) {
+                t.size = n;
+                t.keymaps += 1;
+            }
+        }
+        const seat_listener: c.struct_wl_seat_listener = .{ .capabilities = caps, .name = null };
+        const keyboard_listener: c.struct_wl_keyboard_listener = .{ .keymap = keymap, .enter = null, .leave = null, .key = null, .modifiers = null, .repeat_info = null };
+    };
+
+    var fds: [2]i32 = undefined;
+    try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    const fd = try makeBacking(4096);
+    defer _ = linux.close(fd);
+    try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
+    var external: External = .{ .fd = fd };
+    try peer.registerGlobal(13, wl.Seat, 7, &external, External.seat, External.bound);
+    const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
+    defer c.wl_display_disconnect(display);
+    var trace: Trace = .{};
+    const registry = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(registry);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
+    try drive(&peer, display, &trace, 1);
+    try equal(@as(u32, 13), trace.seat_name);
+    const seat: *c.struct_wl_seat = @ptrCast(c.wl_registry_bind(registry, trace.seat_name, &c.wl_seat_interface, 7) orelse return error.Seat);
+    try equal(@as(c_int, 0), c.wl_seat_add_listener(seat, &External.seat_listener, &external));
+    const keyboard = c.wl_seat_get_keyboard(seat) orelse return error.Keyboard;
+    try equal(@as(c_int, 0), c.wl_keyboard_add_listener(keyboard, &External.keyboard_listener, &external));
+    try drive(&peer, display, &trace, 2);
+    try equal(@as(usize, 1), external.keymaps);
+    try equal(@as(usize, 6), external.size);
+    try std.testing.expectEqualStrings("keymap", &external.received);
+    try expect(external.cloexec);
+    try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+    c.wl_keyboard_release(keyboard);
+    c.wl_seat_release(seat);
+    try drive(&peer, display, &trace, 3);
 }

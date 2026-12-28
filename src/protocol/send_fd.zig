@@ -1,4 +1,4 @@
-//! Outgoing descriptor authority at the checked request boundary.
+//! Outgoing descriptor authority at checked message admission.
 const Fd = @import("wire.zig").Fd;
 
 pub const Error = error{
@@ -38,3 +38,43 @@ pub const Ops = struct {
     claimed: ?*const fn (*anyopaque, Fd) bool = null,
     close: *const fn (Fd) void,
 };
+
+/// Prepare all descriptors as one transaction. Borrowed originals are
+/// duplicated, moves remain caller-owned until commitMoves; any failed
+/// duplicate closes only the copies already prepared.
+pub fn prepare(ops: Ops, sources: []const SendFd, prepared: []Fd) Error!void {
+    @import("std").debug.assert(prepared.len == sources.len);
+    for (sources, 0..) |source, i| {
+        if (source == .fixture) return error.DescriptorPolicy;
+        const fd = source.number();
+        if (fd < 0) return error.InvalidDescriptor;
+        if (fd == ops.protected_fd or (if (ops.claimed) |check| check(ops.claim_context.?, fd) else false))
+            return error.DescriptorAliased;
+        // Validate every move and multi-source batch before any dup can
+        // reuse a descriptor number that was invalid at admission.
+        if (source == .move or sources.len > 1) try ops.validate(fd, source == .move);
+        if (source == .move) {
+            for (sources, 0..) |other, j| {
+                if (j != i and fd == other.number()) return error.DescriptorAliased;
+            }
+        }
+    }
+    var count: usize = 0;
+    errdefer for (sources[0..count], prepared[0..count]) |source, fd| {
+        if (source == .duplicate) ops.close(fd);
+    };
+    for (sources) |source| {
+        prepared[count] = switch (source) {
+            .duplicate => |fd| try ops.duplicate(fd),
+            .move => |slot| slot.*,
+            .fixture => unreachable,
+        };
+        count += 1;
+    }
+}
+
+pub fn commitMoves(sources: []const SendFd) void {
+    for (sources) |source| if (source == .move) {
+        source.move.* = -1;
+    };
+}

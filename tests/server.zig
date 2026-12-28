@@ -1139,3 +1139,190 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try equal(@as(usize, 2), trace.pongs);
     try expect(peer.resource(second.id) == null);
 }
+
+test "caller-owned keyboard event transfers duplicate and move descriptors once" {
+    const External = struct {
+        name: u32 = 0,
+        keymaps: usize = 0,
+        keyboard_stamp: u64 = 0,
+
+        fn registry(t: *@This(), _: *Connection, _: wl.Registry, value: wl.Registry.Event) !void {
+            switch (value) {
+                .global => |global| {
+                    if (std.mem.eql(u8, global.interface, wl.Seat.interface.name)) t.name = global.name;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+
+        fn seat(peer: *server.Peer, object: protocol.ObjectId, t: *@This(), request: wl.Seat.Request) !void {
+            switch (request) {
+                .get_keyboard => |keyboard| {
+                    const version = peer.resource(object).?.version;
+                    try expect(try peer.admitResource(keyboard.id, wl.Keyboard, version, t, keyboardRequest));
+                    t.keyboard_stamp = peer.resource(keyboard.id).?.stamp;
+                },
+                .release => try peer.retireResource(object, peer.resource(object).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+
+        fn bound(peer: *server.Peer, object: protocol.ObjectId, _: u32, _: *@This()) !void {
+            const current = peer.resource(object).?;
+            try peer.sendEvent(object, current.stamp, 0, &.{.{ .uint = @bitCast(wl.Seat.Capability{ .keyboard = true }) }});
+        }
+
+        fn keyboardRequest(peer: *server.Peer, object: protocol.ObjectId, _: *@This(), request: wl.Keyboard.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(object, peer.resource(object).?.stamp),
+            }
+        }
+
+        fn keymap(t: *@This(), _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) !void {
+            switch (event) {
+                .keymap => |map| {
+                    defer _ = linux.close(map.fd);
+                    try equal(wl.Keyboard.KeymapFormat.xkb_v1, map.format);
+                    try equal(@as(u32, 6), map.size);
+                    const flags = linux.fcntl(map.fd, linux.F.GETFD, 0);
+                    try equal(linux.E.SUCCESS, linux.errno(flags));
+                    try expect(flags & linux.FD_CLOEXEC != 0);
+                    var bytes: [6]u8 = undefined;
+                    try equal(bytes.len, linux.pread(map.fd, &bytes, bytes.len, 0));
+                    try testing.expectEqualStrings("keymap", &bytes);
+                    t.keymaps += 1;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+    };
+    var fds = try pair();
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var trace: External = .{};
+    try peer.registerGlobal(11, wl.Seat, 7, &trace, External.seat, External.bound);
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const s = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = s.display().stamp }).getRegistry(s);
+    try conn.setListener(registry, &trace, External.registry);
+    try pump(&peer, conn);
+    const seat = try registry.bind(s, trace.name, wl.Seat, 7);
+    const keyboard = try seat.getKeyboard(s);
+    try conn.setListener(keyboard, &trace, External.keymap);
+    try pump(&peer, conn);
+    var fd = try backing(4096);
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
+    const original = fd;
+    const format: u32 = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1);
+    try testing.expectError(error.InvalidResource, peer.sendEvent(keyboard.id, trace.keyboard_stamp + 1, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } }));
+    try equal(original, fd);
+    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .duplicate = fd } }, .{ .uint = 6 } });
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), trace.keymaps);
+    try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } });
+    try equal(@as(i32, -1), fd);
+    try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
+    try peer.turn();
+    try equal(linux.E.BADF, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
+    try pump(&peer, conn);
+    try equal(@as(usize, 2), trace.keymaps);
+    // An unflushed transferred descriptor is still peer-owned and retires on close.
+    fd = try backing(4096);
+    const unsent = fd;
+    try peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .move = &fd } }, .{ .uint = 6 } });
+    try equal(@as(i32, -1), fd);
+    try testing.expectError(error.DescriptorAliased, peer.sendEvent(keyboard.id, trace.keyboard_stamp, 0, &.{ .{ .uint = format }, .{ .fd = .{ .duplicate = unsent } }, .{ .uint = 6 } }));
+    // Saturate this private socket after its final client observation. The
+    // queued event must retain its FD on an actual EAGAIN, not merely a model.
+    const filler: [4096]u8 = @splat(0);
+    var blocked = false;
+    for (0..1024) |_| {
+        const result = linux.sendto(peer.fd, &filler, filler.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        if (linux.errno(result) == .AGAIN) {
+            blocked = true;
+            break;
+        }
+        try equal(linux.E.SUCCESS, linux.errno(result));
+    }
+    try expect(blocked);
+    try peer.turn();
+    try expect(peer.writable());
+    try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(unsent, linux.F.GETFD, 0)));
+    peer.close();
+    try equal(linux.E.BADF, linux.errno(linux.fcntl(unsent, linux.F.GETFD, 0)));
+}
+
+test "caller-owned request handler can take only its current descriptor" {
+    const External = struct {
+        name: u32 = 0,
+        requests: usize = 0,
+        received: protocol.Fd = -1,
+
+        fn registry(t: *@This(), _: *Connection, _: wl.Registry, value: wl.Registry.Event) !void {
+            switch (value) {
+                .global => |global| {
+                    if (std.mem.eql(u8, global.interface, wl.Shm.interface.name)) t.name = global.name;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+
+        fn shmRequest(peer: *server.Peer, _: protocol.ObjectId, t: *@This(), request: wl.Shm.Request) !void {
+            const create = request.create_pool;
+            try equal(@as(i32, 4096), create.size);
+            t.received = create.fd;
+            var bytes: [5]u8 = undefined;
+            try equal(bytes.len, linux.pread(create.fd, &bytes, bytes.len, 0));
+            try testing.expectEqualStrings("owned", &bytes);
+            if (t.requests == 0) {
+                const taken = try peer.takeFd(create.fd);
+                defer _ = linux.close(taken);
+                try equal(create.fd, taken);
+                try testing.expectError(error.InvalidDescriptor, peer.takeFd(create.fd));
+            }
+            // Second request intentionally leaves the descriptor borrowed.
+            try expect(try peer.admitResource(create.id, wl.ShmPool, 1, t, pool));
+            t.requests += 1;
+        }
+
+        fn pool(peer: *server.Peer, object: protocol.ObjectId, _: *@This(), request: wl.ShmPool.Request) !void {
+            switch (request) {
+                .destroy => try peer.retireResource(object, peer.resource(object).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+    };
+    var fds = try pair();
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var trace: External = .{};
+    try peer.permitRequestDescriptors();
+    try peer.registerGlobal(12, wl.Shm, 1, &trace, External.shmRequest, null);
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const s = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = s.display().stamp }).getRegistry(s);
+    try conn.setListener(registry, &trace, External.registry);
+    try pump(&peer, conn);
+    const shm = try registry.bind(s, trace.name, wl.Shm, 1);
+    const original = try backing(4096);
+    defer _ = linux.close(original);
+    try equal(@as(usize, 5), linux.pwrite(original, "owned", 5, 0));
+    for (0..2) |_| {
+        const pool = try shm.createPool(s, .{ .duplicate = original }, 4096);
+        try pump(&peer, conn);
+        try equal(linux.E.BADF, linux.errno(linux.fcntl(trace.received, linux.F.GETFD, 0)));
+        try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
+        try testing.expectError(error.InvalidDescriptor, peer.takeFd(trace.received));
+        try pool.destroy(s);
+        try pump(&peer, conn);
+    }
+    try equal(@as(usize, 2), trace.requests);
+}

@@ -30,9 +30,10 @@ pub const Message = Session.Message;
 /// Process-local exact occurrence. Only id crosses the Wayland wire.
 /// A stamp is not a security credential; it prevents accidental reuse.
 pub const Handle = @import("Handle.zig");
-pub const SendFd = @import("send_fd.zig").SendFd;
-pub const FdError = @import("send_fd.zig").Error;
-pub const FdOps = @import("send_fd.zig").Ops;
+pub const send_fd = @import("send_fd.zig");
+pub const SendFd = send_fd.SendFd;
+pub const FdError = send_fd.Error;
+pub const FdOps = send_fd.Ops;
 
 pub fn handle(object: anytype) Handle {
     return switch (@typeInfo(@TypeOf(object))) {

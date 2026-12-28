@@ -1,4 +1,4 @@
-//! Linux Unix-stream descriptor admission. No sleep, retries, or allocation.
+//! Linux Unix-stream descriptor admission and transport. No sleep, retries, or allocation.
 const std = @import("std");
 const linux = std.os.linux;
 const Fd = linux.fd_t;
@@ -125,6 +125,55 @@ fn validateFd(fd: Fd, require_cloexec: bool) protocol.FdError!void {
 fn closeFd(fd: Fd) void {
     // Linux consumes the descriptor on close, including EINTR. No retry.
     _ = linux.close(fd);
+}
+
+/// One nonblocking transfer. Positive bytes carry the entire descriptor
+/// prefix supplied to this syscall. The caller owns all descriptors until
+/// then, including on a readiness race or interruption.
+pub const Progress = union(enum) {
+    idle,
+    blocked,
+    interrupted,
+    transferred: struct { bytes: usize, fds: usize },
+};
+
+pub fn cmsgSpace(fds: usize) usize {
+    return @sizeOf(linux.cmsghdr) + std.mem.alignForward(usize, fds * @sizeOf(Fd), @alignOf(linux.cmsghdr));
+}
+
+pub fn send(fd: Fd, bytes: []const u8, fds: []const Fd) error{ ConnectionClosed, OutOfMemory, Unexpected }!Progress {
+    var control: [cmsgSpace(protocol.wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    var controllen: usize = 0;
+    if (fds.len > 0) {
+        std.debug.assert(fds.len <= protocol.wire.max_fds_out);
+        const header: *linux.cmsghdr = @ptrCast(&control);
+        header.* = .{
+            .len = @sizeOf(linux.cmsghdr) + fds.len * @sizeOf(Fd),
+            .level = linux.SOL.SOCKET,
+            .type = linux.SCM.RIGHTS,
+        };
+        @memcpy(control[@sizeOf(linux.cmsghdr)..][0 .. fds.len * @sizeOf(Fd)], std.mem.sliceAsBytes(fds));
+        controllen = cmsgSpace(fds.len);
+    }
+    const iov: [1]std.posix.iovec_const = .{.{ .base = bytes.ptr, .len = bytes.len }};
+    const msg: linux.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = if (controllen == 0) null else &control,
+        .controllen = controllen,
+        .flags = 0,
+    };
+    const rc = linux.sendmsg(fd, &msg, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => if (rc == 0) error.ConnectionClosed else .{ .transferred = .{ .bytes = rc, .fds = fds.len } },
+        .INTR => .interrupted,
+        .AGAIN => .blocked,
+        .PIPE, .CONNRESET => error.ConnectionClosed,
+        .NOMEM, .NOBUFS => error.OutOfMemory,
+        else => error.Unexpected,
+    };
 }
 
 pub const Endpoint = union(enum) {
