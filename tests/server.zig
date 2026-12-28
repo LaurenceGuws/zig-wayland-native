@@ -1506,3 +1506,110 @@ test "server-created data offers publish densely and reuse only retired occurren
     try pump(&peer, conn);
     try equal(@as(usize, 2), trace.retired);
 }
+
+test "actual pathname listener drives buffered requests and an independent peer by readiness" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/wayland-test", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+    var listener = try server.Listener.open(path, 4);
+    defer listener.close() catch {};
+    try testing.expectError(error.AddressInUse, server.Listener.open(path, 4));
+    try equal(@as(?i32, null), try listener.accept());
+
+    const a = try client.TestOwner.connectToPath(testing.allocator, testing.io, path);
+    defer a.deinit();
+    var a_fd = (try listener.accept()) orelse return error.NoPeer;
+    const a_flags = linux.fcntl(a_fd, linux.F.GETFD, 0);
+    try equal(linux.E.SUCCESS, linux.errno(a_flags));
+    try expect(a_flags & linux.FD_CLOEXEC != 0);
+    var peer_a = try server.Peer.adopt(&a_fd);
+    defer peer_a.close();
+    const b = try client.TestOwner.connectToPath(testing.allocator, testing.io, path);
+    defer b.deinit();
+    var b_fd = (try listener.accept()) orelse return error.NoPeer;
+    var peer_b = try server.Peer.adopt(&b_fd);
+    defer peer_b.close();
+    try equal(@as(?i32, null), try listener.accept());
+
+    var trace_a: Trace = .{};
+    var trace_b: Trace = .{};
+    const sa = a.conn.requests();
+    const sb = b.conn.requests();
+    const da: wl.Display = .{ .id = .display, .stamp = sa.display().stamp };
+    const db: wl.Display = .{ .id = .display, .stamp = sb.display().stamp };
+    const a1 = try da.sync(sa);
+    const a2 = try da.sync(sa);
+    const b1 = try db.sync(sb);
+    try a.conn.setListener(a1, &trace_a, Trace.sync);
+    try a.conn.setListener(a2, &trace_a, Trace.sync);
+    try b.conn.setListener(b1, &trace_b, Trace.sync);
+    try a.conn.flush();
+    try b.conn.flush();
+    // Drive actual peer readiness, never an unconditional server pump.
+    const peers = [_]*server.Peer{ &peer_a, &peer_b };
+    for (0..16) |_| {
+        var ready = [_]linux.pollfd{ try peer_a.pollInterest(), try peer_b.pollInterest() };
+        _ = linux.poll(&ready, ready.len, 0);
+        for (ready, peers) |item, peer| {
+            if (item.revents != 0) try peer.turn();
+        }
+        _ = try a.conn.readSome();
+        _ = try a.conn.dispatchPending();
+        _ = try b.conn.readSome();
+        _ = try b.conn.dispatchPending();
+        if (trace_a.done == 2 and trace_b.done == 1) break;
+    }
+    try equal(@as(usize, 2), trace_a.done);
+    try equal(@as(usize, 1), trace_b.done);
+
+    // Deliberately stall A's private socket after its final observation.
+    // B must make progress without waiting for A's pending write.
+    const filler: [4096]u8 = @splat(0);
+    var blocked = false;
+    for (0..1024) |_| {
+        const rc = linux.sendto(peer_a.fd, &filler, filler.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        if (linux.errno(rc) == .AGAIN) {
+            blocked = true;
+            break;
+        }
+        try equal(linux.E.SUCCESS, linux.errno(rc));
+    }
+    try expect(blocked);
+    _ = try da.sync(sa);
+    try a.conn.flush();
+    try peer_a.turn();
+    try expect(peer_a.writable());
+    const b2 = try db.sync(sb);
+    try b.conn.setListener(b2, &trace_b, Trace.sync);
+    try b.conn.flush();
+    for (0..16) |_| {
+        var ready = [_]linux.pollfd{ try peer_a.pollInterest(), try peer_b.pollInterest() };
+        _ = linux.poll(&ready, ready.len, 0);
+        for (ready, peers) |item, peer| {
+            if (item.revents != 0) try peer.turn();
+        }
+        _ = try b.conn.readSome();
+        _ = try b.conn.dispatchPending();
+        if (trace_b.done == 2) break;
+    }
+    try equal(@as(usize, 2), trace_b.done);
+    try expect(peer_a.writable());
+    try listener.close();
+    try testing.expectError(error.FileNotFound, client.TestOwner.connectToPath(testing.allocator, testing.io, path));
+}
+
+test "local listener never removes a replaced pathname" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/wayland-test", .{tmp.sub_path}, 0);
+    defer testing.allocator.free(path);
+    var listener = try server.Listener.open(path, 4);
+    defer listener.close() catch {};
+    try equal(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, path, 0));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "wayland-test", .data = "not this socket" });
+    try testing.expectError(error.PathReplaced, listener.close());
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "wayland-test", testing.allocator, .limited(128));
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("not this socket", bytes);
+}

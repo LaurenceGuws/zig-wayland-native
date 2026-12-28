@@ -1,5 +1,5 @@
 //! Experimental server transport for explicitly adopted Unix stream peers.
-//! Protocol roles may register typed handlers; no compositor or listener.
+//! Protocol roles may register typed handlers; the caller owns the event loop.
 const std = @import("std");
 const linux = std.os.linux;
 const protocol = @import("protocol");
@@ -9,6 +9,7 @@ const wl = @import("wayland-protocols").wl;
 const socket = @import("socket");
 const Fd = protocol.Fd;
 const Id = protocol.ObjectId;
+pub const Listener = @import("listener.zig").Listener;
 
 /// A fixed per-connection bound; no sparse attacker-controlled allocation.
 pub const object_limit = 256;
@@ -187,6 +188,14 @@ pub const Peer = struct {
         return peer.fd >= 0 and !peer.terminal and !peer.writable();
     }
 
+    /// Interest is level-triggered; flushing a complete batch immediately
+    /// dispatches any already buffered request, so it needs no synthetic
+    /// wake or timer while the socket has no new ingress.
+    pub fn pollInterest(peer: *const Peer) !linux.pollfd {
+        if (peer.fd < 0) return error.ConnectionClosed;
+        return .{ .fd = peer.fd, .events = if (peer.writable()) linux.POLL.OUT else linux.POLL.IN };
+    }
+
     /// One nonblocking turn. Queue and flush ordered events before admitting
     /// further ingress; a short write retains the exact unsent suffix.
     pub fn turn(peer: *Peer) !void {
@@ -194,6 +203,15 @@ pub const Peer = struct {
         if (peer.fd < 0) return error.ConnectionClosed;
         if (peer.writable()) {
             try peer.flush();
+            if (peer.fd < 0 or peer.writable()) return;
+            // A read may have carried several requests. Once the previous
+            // batch drains, consume the buffered suffix before waiting for
+            // kernel readiness again.
+            peer.dispatch() catch |err| {
+                peer.close();
+                return err;
+            };
+            if (peer.close_requested) peer.close();
             return;
         }
         if (peer.terminal) {

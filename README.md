@@ -54,9 +54,13 @@ ownership or perform I/O.
 
 The `server` module is a separate Linux-only role, **not a compositor**.
 It takes exclusive ownership of a connected Unix stream explicitly supplied
-by its caller (`server.Peer.adopt`); it never creates or discovers a listening
-socket. Keep the peer in a stable owner slot, do not copy it or retain
-descriptor aliases, and close it when finished. Each peer has independent
+by its caller (`server.Peer.adopt`). `server.Listener.open` binds an explicitly
+named local Unix path in the caller's trusted runtime directory; it refuses
+an existing path, accepts one nonblocking CLOEXEC descriptor at a time, and
+removes only its unchanged bound socket inode. The caller owns readiness and
+every peer's stable slot, not a hidden thread or reactor. Keep the peer at
+that address, do not copy it or retain descriptor aliases, and close it when
+finished. Each peer has independent
 bounded client object IDs (1 through 255), 64 server-created object slots,
 one 4 KiB incoming buffer and one 8 KiB outgoing buffer. The server reuses the protocol codec and generated interface
 metadata, not the client's connection or object lifecycle. Each admitted
@@ -139,9 +143,14 @@ not signal release. Peer disconnect retires all remaining storage.
 Region, damage, frame and region-state requests are refused in this private
 surface subset. No renderer, rendering release or presentation simulation,
 input, seat or Wattle dependency is provided by the built-in private role.
-The turn is nonblocking, but no public reactor, scheduling/fairness contract,
-event routing, production resource policy or compatibility promise is made.
-This is a private local protocol qualification, not a production server API.
+The turn is nonblocking. Listener and peer expose level-triggered
+`pollInterest`; when the previous output batch drains, the peer dispatches
+its buffered request suffix before waiting for further ingress. Actual
+pathname clients prove multiple peer progress while a different peer's
+write is blocked. The caller supplies its own reactor; production resource
+limits, dynamic globals and the full compositor integration remain work to
+do. The built-in surface/SHM role is a private local qualification, not a
+compositor implementation.
 
 ```console
 zig build test-server

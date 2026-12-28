@@ -68,14 +68,19 @@ pub fn cookie(fd: Fd) Error!u64 {
     return value;
 }
 
-/// Attempt exactly one nonblocking Linux pathname connect. EAGAIN on a
-/// saturated AF_UNIX listen queue is not completion readiness; abandon
-/// this socket and let the caller choose whether and when to retry.
-pub fn openPath(path: []const u8) Error!Fd {
+pub fn unixAddress(path: []const u8) Error!linux.sockaddr.un {
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     if (path.len >= address.path.len) return error.NameTooLong;
     @memcpy(address.path[0..path.len], path);
+    return address;
+}
+
+/// Attempt exactly one nonblocking Linux pathname connect. EAGAIN on a
+/// saturated AF_UNIX listen queue is not completion readiness; abandon
+/// this socket and let the caller choose whether and when to retry.
+pub fn openPath(path: []const u8) Error!Fd {
+    const address = try unixAddress(path);
     const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
