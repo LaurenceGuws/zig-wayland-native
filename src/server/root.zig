@@ -178,11 +178,18 @@ pub const Peer = struct {
         peer.incoming_fd_count = 0;
     }
 
+    /// Fence new authority immediately, without retiring resources on the
+    /// caller's callback stack. The display closes it at a safe turn.
+    pub fn requestClose(peer: *Peer) void {
+        if (peer.fd < 0 or peer.closing) return;
+        peer.close_requested = true;
+        peer.terminal = true;
+    }
+
     pub fn close(peer: *Peer) void {
         if (peer.closing) return;
         if (peer.dispatching) {
-            peer.close_requested = true;
-            peer.terminal = true;
+            peer.requestClose();
             return;
         }
         peer.closing = true;
@@ -273,6 +280,10 @@ pub const Peer = struct {
     pub fn turn(peer: *Peer) !void {
         if (peer.dispatching or peer.closing) return error.Reentrant;
         if (peer.fd < 0) return error.ConnectionClosed;
+        if (peer.close_requested) {
+            peer.close();
+            return;
+        }
         if (peer.writable()) {
             try peer.flush();
             if (peer.fd < 0 or peer.writable()) return;

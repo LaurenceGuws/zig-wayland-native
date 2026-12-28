@@ -230,3 +230,31 @@ test "revoked global bind and peer-close notification precede actual resource re
     try std.testing.expectEqual(@as(usize, 1), policy.closes);
     try std.testing.expect(policy.disconnected_before_resources and policy.retired_after_close);
 }
+
+test "deferred transport failure fences authority before retiring caller-owned state" {
+    const Observer = struct {
+        closes: usize = 0,
+        fn close(peer: *server.Peer, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(!peer.connected());
+            self.closes += 1;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    defer _ = linux.close(fds[0]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
+    defer peer.close();
+    var observer: Observer = .{};
+    try peer.observeClose(.{ .context = &observer, .notify = Observer.close });
+    peer.requestClose();
+    try std.testing.expect(!peer.connected());
+    try std.testing.expect(peer.fd >= 0 and peer.resource(.display) != null);
+    try std.testing.expectEqual(@as(usize, 0), observer.closes);
+    try peer.turn();
+    try std.testing.expectEqual(@as(i32, -1), peer.fd);
+    try std.testing.expectEqual(@as(usize, 1), observer.closes);
+    peer.close();
+    try std.testing.expectEqual(@as(usize, 1), observer.closes);
+}
