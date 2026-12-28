@@ -12,6 +12,7 @@ const Id = protocol.ObjectId;
 
 /// A fixed per-connection bound; no sparse attacker-controlled allocation.
 pub const object_limit = 256;
+pub const server_object_limit = 64;
 const global_name = 1;
 const shm_name = 2;
 const compositor_name = 3;
@@ -37,7 +38,7 @@ const Global = struct {
     bound: ?Bind,
     destroy: ?Destroy,
 };
-const Slot = union(enum) { vacant, live: Live, retiring };
+const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
 /// Private SHM backing admission, not a renderer. Slots retain independent
 /// wire-pool and buffer references until their final owning resource retires.
@@ -100,7 +101,7 @@ const Surface = struct {
 /// close it exactly once. No other thread or descriptor alias may access it.
 pub const Peer = struct {
     fd: Fd = -1,
-    resources: [object_limit]Slot = @splat(.vacant),
+    resources: [object_limit + server_object_limit]Slot = @splat(.vacant),
     resource_stamp: u64 = 0,
     globals: [global_limit]Global = undefined,
     global_count: usize = 0,
@@ -114,6 +115,7 @@ pub const Peer = struct {
     incoming_fd_count: usize = 0,
     allow_request_fds: bool = false,
     active_fd_count: usize = 0,
+    active_destructor: ?protocol.Handle = null,
     pools: [pool_limit]?Pool = @splat(null),
     buffers: [buffer_limit]?Buffer = @splat(null),
     surfaces: [surface_limit]?Surface = @splat(null),
@@ -168,7 +170,7 @@ pub const Peer = struct {
                 else => continue,
             };
             slot.* = .retiring;
-            if (live.destroy) |destroy| destroy(peer, @fromBackingInt(@as(u32, @intCast(index))), live.resource, live.context, .disconnected);
+            if (live.destroy) |destroy| destroy(peer, idFor(index), live.resource, live.context, .disconnected);
         }
         peer.discardFds();
         for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
@@ -305,9 +307,21 @@ pub const Peer = struct {
         return live.resource;
     }
 
+    fn resourceIndex(id: Id) ?usize {
+        const raw = @backingInt(id);
+        if (id.isServer()) {
+            const index = raw - Id.server_start;
+            return if (index < server_object_limit) object_limit + index else null;
+        }
+        return if (raw < object_limit) raw else null;
+    }
+
+    fn idFor(index: usize) Id {
+        return @fromBackingInt(@as(u32, @intCast(if (index < object_limit) index else Id.server_start + index - object_limit)));
+    }
+
     fn liveResource(peer: *const Peer, id: Id) ?Live {
-        const index = @backingInt(id);
-        if (index >= object_limit) return null;
+        const index = resourceIndex(id) orelse return null;
         return switch (peer.resources[index]) {
             .live => |value| value,
             else => null,
@@ -361,16 +375,21 @@ pub const Peer = struct {
         }.destroy;
     }
 
-    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !void {
-        const slot = &peer.resources[@backingInt(id)];
-        std.debug.assert(slot.* == .vacant and version > 0 and version <= iface.version);
+    fn newLive(peer: *Peer, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !Live {
+        std.debug.assert(version > 0 and version <= iface.version);
         peer.resource_stamp = std.math.add(u64, peer.resource_stamp, 1) catch return error.ResourceIdentityExhausted;
-        slot.* = .{ .live = .{
+        return .{
             .resource = .{ .interface = iface, .version = version, .stamp = peer.resource_stamp },
             .handler = handler,
             .context = context,
             .destroy = destroy,
-        } };
+        };
+    }
+
+    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !void {
+        const slot = &peer.resources[resourceIndex(id).?];
+        std.debug.assert(slot.* == .vacant);
+        slot.* = .{ .live = try peer.newLive(iface, version, handler, context, destroy) };
     }
 
     fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
@@ -452,9 +471,42 @@ pub const Peer = struct {
         return false;
     }
 
+    /// Introduce one server-created child in the event that publishes it.
+    /// No externally visible reservation, no sparse ID, and no ownership
+    /// transfer if the event cannot be queued.
+    pub fn introduce(peer: *Peer, parent: protocol.Handle, opcode: u16, comptime T: type, context: anytype, comptime callbacks: anytype, args: []const protocol.request.Arg) !protocol.Handle {
+        const live = peer.resource(parent.id) orelse return error.InvalidResource;
+        if (peer.terminal or live.stamp != parent.stamp) return error.InvalidResource;
+        if (opcode >= live.interface.events.len or live.interface.events[opcode].since > live.version) return error.InvalidOpcode;
+        const spec = live.interface.events[opcode];
+        if (spec.args.len != args.len + 1 or spec.args.len > wire.max_args) return error.InvalidArgument;
+        var position: ?usize = null;
+        for (spec.args, 0..) |arg, i| {
+            if (arg.kind != .new_id) continue;
+            if (position != null or !protocol.request.interfaceMatches(&T.interface, arg.interface orelse return error.InvalidResource))
+                return error.InvalidResource;
+            position = i;
+        }
+        const at = position orelse return error.InvalidArgument;
+        const index = for (peer.resources[object_limit..], object_limit..) |slot, i| {
+            if (slot == .vacant) break i;
+        } else return error.ServerObjectLimit;
+        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
+        const child = try peer.newLive(&T.interface, @min(live.version, T.interface.version), requestHandler(T, @TypeOf(context), callbacks.request), contextPointer(context), destroyHandler(@TypeOf(context), destroy));
+        const handle: protocol.Handle = .{ .id = idFor(index), .stamp = child.resource.stamp };
+        peer.resources[index] = .{ .reserved = child };
+        errdefer peer.resources[index] = .vacant;
+        var values: [wire.max_args]protocol.request.Arg = undefined;
+        @memcpy(values[0..at], args[0..at]);
+        values[at] = .{ .new_id = handle };
+        @memcpy(values[at + 1 .. spec.args.len], args[at..]);
+        try peer.sendEvent(parent.id, parent.stamp, opcode, values[0..spec.args.len]);
+        return handle;
+    }
+
     /// Queue an event for the exact still-live occurrence. Descriptor
-    /// authority transfers only after the entire event is admitted. Server
-    /// created IDs remain excluded until their lifecycle is implemented.
+    /// authority transfers only after the entire event is admitted. A new
+    /// server ID is only valid when reserved by introduce for this event.
     pub fn sendEvent(peer: *Peer, id: Id, stamp: u64, opcode: u16, args: []const protocol.request.Arg) !void {
         const live = peer.resource(id) orelse return error.InvalidResource;
         if (live.stamp != stamp or peer.terminal) return error.InvalidResource;
@@ -466,6 +518,7 @@ pub const Peer = struct {
         var wire_args: [wire.max_args]protocol.Arg = undefined;
         var sources: [wire.max_fds_out]protocol.SendFd = undefined;
         var next_fd: usize = 0;
+        var introduced: ?usize = null;
         for (spec.args, args, wire_args[0..args.len]) |arg_spec, arg, *value| {
             if (arg_spec.kind != std.meta.activeTag(arg)) return error.InvalidArgument;
             value.* = switch (arg) {
@@ -485,7 +538,19 @@ pub const Peer = struct {
                     }
                     break :blk .{ .object = handle.id };
                 },
-                .new_id => return error.ServerObjectUnsupported,
+                .new_id => |handle| blk: {
+                    if (introduced != null or !handle.id.isServer()) return error.InvalidResource;
+                    const index = resourceIndex(handle.id) orelse return error.InvalidResource;
+                    const child = switch (peer.resources[index]) {
+                        .reserved => |reserved| reserved.resource,
+                        else => return error.InvalidResource,
+                    };
+                    if (child.stamp != handle.stamp or
+                        !protocol.request.interfaceMatches(child.interface, arg_spec.interface orelse return error.InvalidResource) or
+                        child.version != @min(live.version, child.interface.version)) return error.InvalidResource;
+                    introduced = index;
+                    break :blk .{ .new_id = handle.id };
+                },
                 .fd => |source| blk: {
                     sources[next_fd] = source;
                     next_fd += 1;
@@ -494,7 +559,8 @@ pub const Peer = struct {
             };
         }
         const size = try wire.encodedSize(spec.args, wire_args[0..args.len]);
-        if (size > peer.outgoing.len - peer.outgoing_len) return error.OutputCapacity;
+        const deletion_bytes: usize = if (spec.destructor and !id.isServer()) wire.header_size + 4 else 0;
+        if (@as(usize, size) + deletion_bytes > peer.outgoing.len - peer.outgoing_len) return error.OutputCapacity;
         var ops = socket.fd_ops;
         ops.protected_fd = peer.fd;
         ops.claimed = claimedDescriptor;
@@ -504,11 +570,21 @@ pub const Peer = struct {
         protocol.send_fd.commitMoves(sources[0..next_fd]);
         wire.encode(peer.outgoing[peer.outgoing_len..][0..size], id, opcode, wire_args[0..args.len]);
         peer.outgoing_len += size;
+        if (introduced) |index| {
+            const child = peer.resources[index].reserved;
+            peer.resources[index] = .{ .live = child };
+        }
+        if (spec.destructor) try peer.retire(id);
     }
 
     pub fn retireResource(peer: *Peer, id: Id, stamp: u64) !void {
         const live = peer.resource(id) orelse return error.InvalidResource;
         if (id == .display or live.stamp != stamp or peer.terminal) return error.InvalidResource;
+        // Client-visible resources retire on a destructor request/event,
+        // except an explicitly cancelled wl_callback.
+        const authorized = if (peer.active_destructor) |active| active.id == id and active.stamp == stamp else false;
+        if (!authorized and (id.isServer() or !protocol.request.interfaceMatches(live.interface, &core.callback)))
+            return error.NotDestructor;
         try peer.retire(id);
     }
 
@@ -699,8 +775,8 @@ pub const Peer = struct {
 
     fn retire(peer: *Peer, id: Id) !void {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
-        try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
-        peer.resources[@backingInt(id)] = .retiring;
+        if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
+        peer.resources[resourceIndex(id).?] = if (id.isServer() and !peer.writable()) .vacant else .retiring;
         if (live.destroy) |destroy| destroy(peer, id, live.resource, live.context, .retired);
     }
 
@@ -728,9 +804,11 @@ pub const Peer = struct {
             {
                 peer.dispatching = true;
                 peer.active_fd_count = fd_count;
+                peer.active_destructor = if (spec.destructor) .{ .id = h.object, .stamp = admitted.stamp } else null;
                 defer {
                     peer.dispatching = false;
                     peer.active_fd_count = 0;
+                    peer.active_destructor = null;
                 }
                 try live.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.context);
             }

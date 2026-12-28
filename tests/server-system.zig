@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const c = @import("wayland_client_abi");
 const server = @import("server");
 const Id = @import("protocol").ObjectId;
+const Handle = @import("protocol").Handle;
 const wl = @import("wayland-protocols").wl;
 const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
@@ -12,6 +13,7 @@ const Trace = struct {
     shm_name: u32 = 0,
     compositor_name: u32 = 0,
     seat_name: u32 = 0,
+    data_manager_name: u32 = 0,
     globals: u32 = 0,
     data: u32 = 0,
     dones: u32 = 0,
@@ -30,6 +32,8 @@ const Trace = struct {
             trace.compositor_name = name;
         } else if (std.mem.eql(u8, std.mem.span(interface), "wl_seat") and version == 7) {
             trace.seat_name = name;
+        } else if (std.mem.eql(u8, std.mem.span(interface), "wl_data_device_manager") and version == 3) {
+            trace.data_manager_name = name;
         }
     }
     fn removed(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
@@ -560,4 +564,111 @@ test "independent system keyboard receives a real server-owned descriptor" {
     c.wl_keyboard_release(keyboard);
     c.wl_seat_release(seat);
     try drive(&peer, display, &trace, 3);
+}
+
+test "independent system data device receives and reuses an introduced server ID" {
+    const External = struct {
+        device: ?Handle = null,
+        offer: ?*c.struct_wl_data_offer = null,
+        offer_id: u32 = 0,
+        mime_count: usize = 0,
+        selections: usize = 0,
+        destroyed: usize = 0,
+        listener_ok: bool = true,
+
+        fn seat(peer: *server.Peer, id: Id, _: *@This(), request: wl.Seat.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn manager(peer: *server.Peer, id: Id, t: *@This(), request: wl.DataDeviceManager.Request) !void {
+            switch (request) {
+                .get_data_device => |create| {
+                    const seat_resource = peer.resource(create.seat) orelse return error.InvalidResource;
+                    try equal(&wl.Seat.interface, seat_resource.interface);
+                    try expect(try peer.admitResource(create.id, wl.DataDevice, peer.resource(id).?.version, t, .{ .request = deviceRequest }));
+                    t.device = .{ .id = create.id, .stamp = peer.resource(create.id).?.stamp };
+                },
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn deviceRequest(peer: *server.Peer, id: Id, _: *@This(), request: wl.DataDevice.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn offerRequest(peer: *server.Peer, id: Id, _: *@This(), request: wl.DataOffer.Request) !void {
+            switch (request) {
+                .destroy => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn offerDestroyed(_: *server.Peer, _: Id, _: server.Resource, t: *@This(), reason: server.DestroyReason) void {
+            if (reason == .retired) t.destroyed += 1;
+        }
+        fn newOffer(context: ?*anyopaque, _: ?*c.struct_wl_data_device, offer: ?*c.struct_wl_data_offer) callconv(.c) void {
+            const t: *@This() = @ptrCast(@alignCast(context));
+            t.offer = offer;
+            t.offer_id = c.wl_proxy_get_id(@ptrCast(offer));
+            if (c.wl_data_offer_add_listener(offer, &offer_listener, t) != 0) t.listener_ok = false;
+        }
+        fn mime(context: ?*anyopaque, _: ?*c.struct_wl_data_offer, value: [*c]const u8) callconv(.c) void {
+            const t: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, std.mem.span(value), "text/plain")) t.mime_count += 1;
+        }
+        fn selection(context: ?*anyopaque, _: ?*c.struct_wl_data_device, offer: ?*c.struct_wl_data_offer) callconv(.c) void {
+            const t: *@This() = @ptrCast(@alignCast(context));
+            if (offer != null and offer == t.offer) t.selections += 1;
+        }
+        const offer_listener: c.struct_wl_data_offer_listener = .{ .offer = mime, .source_actions = null, .action = null };
+        const device_listener: c.struct_wl_data_device_listener = .{ .data_offer = newOffer, .enter = null, .leave = null, .motion = null, .drop = null, .selection = selection };
+    };
+
+    var fds: [2]i32 = undefined;
+    try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var external: External = .{};
+    try peer.registerGlobal(21, wl.Seat, 7, &external, .{ .request = External.seat });
+    try peer.registerGlobal(22, wl.DataDeviceManager, 3, &external, .{ .request = External.manager });
+    const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
+    defer c.wl_display_disconnect(display);
+    var trace: Trace = .{};
+    const registry = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(registry);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
+    try drive(&peer, display, &trace, 1);
+    const seat: *c.struct_wl_seat = @ptrCast(c.wl_registry_bind(registry, trace.seat_name, &c.wl_seat_interface, 7) orelse return error.Seat);
+    const manager: *c.struct_wl_data_device_manager = @ptrCast(c.wl_registry_bind(registry, trace.data_manager_name, &c.wl_data_device_manager_interface, 3) orelse return error.Manager);
+    defer c.wl_data_device_manager_destroy(manager);
+    const device = c.wl_data_device_manager_get_data_device(manager, seat) orelse return error.Device;
+    try equal(@as(c_int, 0), c.wl_data_device_add_listener(device, &External.device_listener, &external));
+    try drive(&peer, display, &trace, 2);
+    const parent = external.device.?;
+    var previous: ?Handle = null;
+    for (0..2) |i| {
+        const offer = try peer.introduce(parent, 0, wl.DataOffer, &external, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+        if (previous) |old| {
+            try equal(old.id, offer.id);
+            try expect(old.stamp != offer.stamp);
+        }
+        try peer.sendEvent(offer.id, offer.stamp, 0, &.{.{ .string = "text/plain" }});
+        try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = offer }});
+        try drive(&peer, display, &trace, @intCast(3 + i * 2));
+        try expect(external.listener_ok);
+        try equal(@backingInt(offer.id), external.offer_id);
+        try equal(i + 1, external.mime_count);
+        try equal(i + 1, external.selections);
+        c.wl_data_offer_destroy(external.offer);
+        external.offer = null;
+        try drive(&peer, display, &trace, @intCast(4 + i * 2));
+        try equal(i + 1, external.destroyed);
+        try expect(peer.resource(offer.id) == null);
+        previous = offer;
+    }
+    c.wl_data_device_release(device);
+    c.wl_seat_release(seat);
+    try drive(&peer, display, &trace, 7);
 }

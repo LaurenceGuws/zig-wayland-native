@@ -57,8 +57,8 @@ It takes exclusive ownership of a connected Unix stream explicitly supplied
 by its caller (`server.Peer.adopt`); it never creates or discovers a listening
 socket. Keep the peer in a stable owner slot, do not copy it or retain
 descriptor aliases, and close it when finished. Each peer has independent
-bounded object IDs (1 through 255), one 4 KiB incoming buffer and one 8 KiB
-outgoing buffer. The server reuses the protocol codec and generated interface
+bounded client object IDs (1 through 255), 64 server-created object slots,
+one 4 KiB incoming buffer and one 8 KiB outgoing buffer. The server reuses the protocol codec and generated interface
 metadata, not the client's connection or object lifecycle. Each admitted
 resource records its actual interface, negotiated version and per-peer
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
@@ -76,12 +76,18 @@ unavailable, once on explicit retirement or disconnect. A close requested
 inside a handler is deferred until its borrowed message is returned.
 Checked events and
 explicit retirement use `sendEvent` and `retireResource` with the exact occurrence
-stamp. Object event arguments refer to exact live stamps. Event descriptors
+stamp. Object event arguments refer to exact live stamps. A caller introduces
+one server-created child and its typed handler atomically with the event's
+new ID using `introduce`; failed admission leaves no reservation or ID gap.
+Server-owned IDs are retired by the protocol destructor (no client delete_id)
+and only reused after any queued events drain. Native and system clients both
+exercise actual data-offer creation, selection references and ID reuse.
+Event descriptors
 use the shared duplicate/move transaction, committed only after capacity and
 argument admission. The client and server use the same nonblocking SCM_RIGHTS
 send operation: a positive send retires the descriptor prefix, an interrupted
-or blocked send transfers nothing. Dynamic global removal and server-created
-IDs remain to be implemented. Native XDG ping/pong and an
+or blocked send transfers nothing. Dynamic global removal remains to be
+implemented. Native XDG ping/pong and an
 independent libwayland-client compositor/region actor exercise the same
 registration and dispatch path outside the built-in private fixture roles.
 
@@ -132,7 +138,7 @@ not signal release. Peer disconnect retires all remaining storage.
 
 Region, damage, frame and region-state requests are refused in this private
 surface subset. No renderer, rendering release or presentation simulation,
-input, seat, server-created IDs or Wattle dependency is provided.
+input, seat or Wattle dependency is provided by the built-in private role.
 The turn is nonblocking, but no public reactor, scheduling/fairness contract,
 event routing, production resource policy or compatibility promise is made.
 This is a private local protocol qualification, not a production server API.

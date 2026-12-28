@@ -1367,3 +1367,142 @@ test "caller-owned request handler can take only its current descriptor" {
     try equal(linux.E.BADF, linux.errno(linux.fcntl(trace.received, linux.F.GETFD, 0)));
     try equal(@as(usize, 3), trace.requests);
 }
+
+test "server-created data offers publish densely and reuse only retired occurrences" {
+    const External = struct {
+        seat_name: u32 = 0,
+        manager_name: u32 = 0,
+        device: ?protocol.Handle = null,
+        offer: ?wl.DataOffer = null,
+        mime_count: usize = 0,
+        selections: usize = 0,
+        retired: usize = 0,
+
+        fn registry(t: *@This(), _: *Connection, _: wl.Registry, value: wl.Registry.Event) !void {
+            switch (value) {
+                .global => |g| {
+                    if (std.mem.eql(u8, g.interface, wl.Seat.interface.name)) t.seat_name = g.name;
+                    if (std.mem.eql(u8, g.interface, wl.DataDeviceManager.interface.name)) t.manager_name = g.name;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+        fn seat(peer: *server.Peer, id: protocol.ObjectId, _: *@This(), request: wl.Seat.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn manager(peer: *server.Peer, id: protocol.ObjectId, t: *@This(), request: wl.DataDeviceManager.Request) !void {
+            switch (request) {
+                .get_data_device => |create| {
+                    const seat_resource = peer.resource(create.seat) orelse return error.InvalidResource;
+                    try equal(&wl.Seat.interface, seat_resource.interface);
+                    try expect(try peer.admitResource(create.id, wl.DataDevice, peer.resource(id).?.version, t, .{ .request = deviceRequest }));
+                    t.device = .{ .id = create.id, .stamp = peer.resource(create.id).?.stamp };
+                },
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn deviceRequest(peer: *server.Peer, id: protocol.ObjectId, _: *@This(), request: wl.DataDevice.Request) !void {
+            switch (request) {
+                .release => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn offerRequest(peer: *server.Peer, id: protocol.ObjectId, _: *@This(), request: wl.DataOffer.Request) !void {
+            switch (request) {
+                .destroy => try peer.retireResource(id, peer.resource(id).?.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+        fn offerDestroyed(_: *server.Peer, _: protocol.ObjectId, _: server.Resource, t: *@This(), reason: server.DestroyReason) void {
+            if (reason == .retired) t.retired += 1;
+        }
+        fn deviceEvent(t: *@This(), conn: *Connection, _: wl.DataDevice, event: wl.DataDevice.Event) !void {
+            switch (event) {
+                .data_offer => |created| {
+                    t.offer = created.id;
+                    try conn.setListener(created.id, t, offerEvent);
+                },
+                .selection => |selection| if (selection.id) |selected| {
+                    try equal(t.offer.?.id, selected.id);
+                    try equal(t.offer.?.stamp, selected.stamp);
+                    t.selections += 1;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+        fn offerEvent(t: *@This(), _: *Connection, _: wl.DataOffer, event: wl.DataOffer.Event) !void {
+            switch (event) {
+                .offer => |offer| {
+                    try testing.expectEqualStrings("text/plain", offer.mime_type);
+                    t.mime_count += 1;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+    };
+    var fds = try pair();
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var trace: External = .{};
+    try peer.registerGlobal(21, wl.Seat, 7, &trace, .{ .request = External.seat });
+    try peer.registerGlobal(22, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager });
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const s = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = s.display().stamp }).getRegistry(s);
+    try conn.setListener(registry, &trace, External.registry);
+    try pump(&peer, conn);
+    const seat = try registry.bind(s, trace.seat_name, wl.Seat, 7);
+    const manager = try registry.bind(s, trace.manager_name, wl.DataDeviceManager, 3);
+    const device = try manager.getDataDevice(s, seat);
+    try conn.setListener(device, &trace, External.deviceEvent);
+    try pump(&peer, conn);
+    const parent = trace.device.?;
+    try equal(device.id, parent.id);
+    // Fill a valid event queue, fail the publication, then prove there is no
+    // leaked reservation or gap in the first server-created wire ID.
+    var full = false;
+    for (0..1024) |_| {
+        peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = .{ .id = .null, .stamp = 0 } }}) catch |err| {
+            try equal(error.OutputCapacity, err);
+            full = true;
+            break;
+        };
+    }
+    try expect(full);
+    try testing.expectError(error.OutputCapacity, peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{}));
+    try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
+    try pump(&peer, conn);
+    const first = try peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+    try equal(@as(protocol.ObjectId, @fromBackingInt(protocol.ObjectId.server_start)), first.id);
+    try equal(@as(u32, 3), peer.resource(first.id).?.version);
+    try testing.expectError(error.NotDestructor, peer.retireResource(first.id, first.stamp));
+    try peer.sendEvent(first.id, first.stamp, 0, &.{.{ .string = "text/plain" }});
+    try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = first }});
+    try testing.expectError(error.InvalidResource, peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = parent }}));
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), trace.mime_count);
+    try equal(@as(usize, 1), trace.selections);
+    const old = trace.offer.?;
+    try equal(first.id, old.id);
+    try old.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), trace.retired);
+    try expect(peer.resource(first.id) == null);
+    const second = try peer.introduce(parent, 0, wl.DataOffer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }, &.{});
+    try equal(first.id, second.id);
+    try expect(first.stamp != second.stamp);
+    try testing.expectError(error.InvalidResource, peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = first }}));
+    try peer.sendEvent(second.id, second.stamp, 0, &.{.{ .string = "text/plain" }});
+    try peer.sendEvent(parent.id, parent.stamp, 5, &.{.{ .object = second }});
+    try pump(&peer, conn);
+    try expect(trace.offer.?.stamp != old.stamp);
+    try equal(@as(usize, 2), trace.selections);
+    try trace.offer.?.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 2), trace.retired);
+}
