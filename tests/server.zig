@@ -75,6 +75,10 @@ test "actual typed client registry bind sync destruction and callback ID reuse" 
     try equal(@as(usize, 1), trace.globals);
     try equal(@as(usize, 1), trace.done);
     try equal(@as(u32, 1), trace.callback);
+    const original_registry = peer.resource(registry.id).?;
+    try equal(&wl.Registry.interface, original_registry.interface);
+    try equal(@as(u32, 1), original_registry.version);
+    try expect(peer.resource(first.id) == null);
     const second = try display.sync(s);
     try equal(first.id, second.id);
     try expect(first.stamp != second.stamp);
@@ -100,6 +104,10 @@ test "actual typed client registry bind sync destruction and callback ID reuse" 
     try conn.setListener(new_registry, &trace, Trace.registry);
     try pump(&peer, conn);
     try equal(@as(usize, 2), trace.globals);
+    const replacement = peer.resource(new_registry.id).?;
+    try equal(original_registry.interface, replacement.interface);
+    try equal(original_registry.version, replacement.version);
+    try expect(original_registry.stamp != replacement.stamp);
     try fresh.destroyRegistry(s, before_delete);
     try fresh.destroyRegistry(s, new_registry);
     try fresh.destroy(s);

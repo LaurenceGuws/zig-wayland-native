@@ -59,7 +59,10 @@ socket. Keep the peer in a stable owner slot, do not copy it or retain
 descriptor aliases, and close it when finished. Each peer has independent
 bounded object IDs (1 through 255), one 4 KiB incoming buffer and one 8 KiB
 outgoing buffer. The server reuses the protocol codec and generated interface
-metadata, not the client's connection or object lifecycle. All supported requests now use the generated typed decoder.
+metadata, not the client's connection or object lifecycle. Each admitted
+resource records its actual interface, negotiated version and per-peer
+occurrence stamp; a retiring ID is unavailable until its ordered delete_id
+has been sent. All supported requests use the generated typed decoder.
 
 Supported in this prototype: display sync and registry creation, discovery
 and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,
