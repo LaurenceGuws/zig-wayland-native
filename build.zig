@@ -112,13 +112,16 @@ fn presentModule(
 /// Wire the server transport to exactly the protocol bindings supplied by
 /// its consumer. Core resource identity and authored extensions must share
 /// this single generated module, just like the presenter.
-pub fn addServer(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module) *std.Build.Module {
+pub const ServerOptions = struct { qualification: bool = false };
+
+pub fn addServer(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module, options: ServerOptions) *std.Build.Module {
     return serverModule(
         b,
         wayland_dep.path("src/server/root.zig"),
         wayland_dep.module("protocol"),
         wayland_dep.module("socket"),
         protocols,
+        options,
     );
 }
 
@@ -128,7 +131,10 @@ fn serverModule(
     protocol: *std.Build.Module,
     socket: *std.Build.Module,
     protocols: *std.Build.Module,
+    options: ServerOptions,
 ) *std.Build.Module {
+    const settings = b.addOptions();
+    settings.addOption(bool, "qualification", options.qualification);
     return b.createModule(.{
         .root_source_file = root,
         .target = protocols.resolved_target,
@@ -137,6 +143,7 @@ fn serverModule(
             .{ .name = "protocol", .module = protocol },
             .{ .name = "wayland-protocols", .module = protocols },
             .{ .name = "socket", .module = socket },
+            .{ .name = "server_options", .module = settings.createModule() },
         },
     });
 }
@@ -243,8 +250,8 @@ pub fn build(b: *std.Build) void {
     const minimal_bindings = generate(b, scanner_exe, protocol, default_xml, .{ .target = target, .optimize = optimize });
     const present_minimal = presentModule(b, b.path("src/present/root.zig"), protocol, client, minimal_bindings);
 
-    const server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, minimal_bindings);
-    const extended_server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, bindings);
+    const server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, minimal_bindings, .{});
+    const extended_server = serverModule(b, b.path("src/server/root.zig"), protocol, socket, bindings, .{});
     const extended_server_tests = b.addTest(.{
         .use_llvm = true,
         .use_lld = false,

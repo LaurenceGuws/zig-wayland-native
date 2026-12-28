@@ -131,7 +131,14 @@ pub const CloseObserver = struct {
 /// One interface's exact child count within a synchronous introduction cohort.
 pub const Introduction = struct { interface: *const protocol.Interface, count: usize };
 
-const testing_build = @import("builtin").is_test;
+pub const qualification_build = @import("builtin").is_test or @import("server_options").qualification;
+const testing_build = qualification_build;
+/// Read-only private qualification observations at the real transport seam.
+pub const Trace = union(enum) {
+    event: struct { receiver: Id, interface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg },
+    retired: struct { handle: protocol.Handle, reason: DestroyReason },
+};
+const TraceObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque, Trace) void };
 const AdmissionFault = struct { interface: *const protocol.Interface, remaining: usize };
 const NoMemoryObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void };
 
@@ -162,8 +169,24 @@ pub const Peer = struct {
     outgoing_fds: [wire.max_fds_out]Fd = undefined,
     outgoing_fd_count: usize = 0,
     terminal: bool = false,
+    test_trace_observer: if (testing_build) ?TraceObserver else void = if (testing_build) null else {},
     test_admission_fault: if (testing_build) ?AdmissionFault else void = if (testing_build) null else {},
     test_no_memory_observer: if (testing_build) ?NoMemoryObserver else void = if (testing_build) null else {},
+
+    pub fn setTraceObserverForTest(peer: *Peer, context: *anyopaque, notify: *const fn (*Peer, *anyopaque, Trace) void) void {
+        if (comptime !testing_build) @compileError("transport trace is qualification-only");
+        std.debug.assert(peer.test_trace_observer == null);
+        peer.test_trace_observer = .{ .context = context, .notify = notify };
+    }
+
+    pub fn clearTraceObserverForTest(peer: *Peer) void {
+        if (comptime !testing_build) @compileError("transport trace is qualification-only");
+        peer.test_trace_observer = null;
+    }
+
+    fn trace(peer: *Peer, value: Trace) void {
+        if (comptime testing_build) if (peer.test_trace_observer) |observer| observer.notify(peer, observer.context, value);
+    }
 
     /// Private tests inject an exact occurrence failure at actual admission.
     /// The product binary has neither the field nor a usable fault method.
@@ -261,7 +284,9 @@ pub const Peer = struct {
                 else => continue,
             };
             slot.* = .retiring;
-            if (live.implementation.destroy) |destroy| destroy(peer, @fromBackingInt(base + @as(u32, @intCast(index))), live.resource, live.implementation.context, .disconnected);
+            const id: Id = @fromBackingInt(base + @as(u32, @intCast(index)));
+            peer.trace(.{ .retired = .{ .handle = .{ .id = id, .stamp = live.resource.stamp }, .reason = .disconnected } });
+            if (live.implementation.destroy) |destroy| destroy(peer, id, live.resource, live.implementation.context, .disconnected);
         }
     }
 
@@ -382,6 +407,7 @@ pub const Peer = struct {
         const size = try wire.encodedSize(iface.events[opcode].args, args);
         try peer.reserveOutput(size);
         wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, args);
+        peer.trace(.{ .event = .{ .receiver = id, .interface = iface, .opcode = opcode, .args = args } });
     }
 
     /// Flush only already queued events, without consuming new requests.
@@ -866,6 +892,7 @@ pub const Peer = struct {
         peer.outgoing_fd_count += next_fd;
         protocol.send_fd.commitMoves(sources[0..next_fd]);
         wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, wire_args[0..args.len]);
+        peer.trace(.{ .event = .{ .receiver = id, .interface = iface, .opcode = opcode, .args = wire_args[0..args.len] } });
         if (introduced) |index| {
             const child = peer.server_resources.items[index].reserved;
             peer.server_resources.items[index] = .{ .live = child };
@@ -888,6 +915,7 @@ pub const Peer = struct {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
         if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
         peer.resourceSlot(id).?.* = if (id.isServer() and !peer.writable()) .vacant else .retiring;
+        peer.trace(.{ .retired = .{ .handle = .{ .id = id, .stamp = live.resource.stamp }, .reason = .retired } });
         if (live.implementation.destroy) |destroy| destroy(peer, id, live.resource, live.implementation.context, .retired);
     }
 

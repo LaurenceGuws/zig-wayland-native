@@ -286,3 +286,40 @@ test "exact native admission fault observes real no-memory and disconnects only 
     try peer.flushOutgoing();
     try std.testing.expectEqual(@as(i32, -1), peer.fd);
 }
+
+test "native transport trace records queued done before delete and retired exact occurrence" {
+    const Observer = struct {
+        sequence: [3]u8 = .{ 0, 0, 0 },
+        count: usize = 0,
+        fn trace(_: *server.Peer, raw: *anyopaque, value: server.Trace) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.count >= self.sequence.len) return;
+            switch (value) {
+                .event => |event| {
+                    if (event.receiver == @as(protocol.ObjectId, @fromBackingInt(2)) and event.opcode == 0) self.sequence[self.count] = 1 else if (event.receiver == .display and event.opcode == 1 and event.args[0].uint == 2) self.sequence[self.count] = 2 else return;
+                },
+                .retired => |retired| {
+                    if (@backingInt(retired.handle.id) != 2 or retired.reason != .retired) return;
+                    self.sequence[self.count] = 3;
+                },
+            }
+            self.count += 1;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    defer _ = linux.close(fds[0]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
+    defer peer.close();
+    var observer: Observer = .{};
+    peer.setTraceObserverForTest(&observer, Observer.trace);
+    defer peer.clearTraceObserverForTest();
+    var request: [12]u8 = undefined;
+    protocol.wire.encode(&request, .display, 0, &.{.{ .new_id = @fromBackingInt(2) }});
+    try std.testing.expectEqual(@as(usize, request.len), linux.write(fds[0], &request, request.len));
+    try peer.turn();
+    try std.testing.expectEqual(@as(usize, 3), observer.count);
+    try std.testing.expectEqual([3]u8{ 1, 2, 3 }, observer.sequence);
+    try std.testing.expect(peer.resource(@fromBackingInt(2)) == null);
+}
