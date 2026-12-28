@@ -668,6 +668,23 @@ pub const Peer = struct {
         return false;
     }
 
+    /// Preflight an exact synchronous cohort of descriptor-free child
+    /// introductions and events. The caller owns payload validation and must
+    /// publish the cohort without yielding or invoking unrelated producers.
+    /// This reserves storage, not IDs, and publishes no event or occurrence.
+    pub fn reserveIntroductions(peer: *Peer, count: usize, outgoing_bytes: usize) !void {
+        if (!peer.connected()) return error.ConnectionClosed;
+        var vacant: usize = 0;
+        for (peer.server_resources.items) |slot| if (slot == .vacant) {
+            vacant += 1;
+        };
+        const additional = count -| vacant;
+        if (additional > peer.limits.server_objects - peer.server_resources.items.len) return error.ServerObjectLimit;
+        if (count > std.math.maxInt(u64) - peer.sequence.?.last_resource) return error.ResourceIdentityExhausted;
+        try protocol.bounded.reserve(&peer.server_resources, peer.allocator.?, additional, peer.limits.server_objects);
+        try peer.reserveOutput(outgoing_bytes);
+    }
+
     /// Introduce one server-created child in the event that publishes it.
     /// No externally visible reservation, no sparse ID, and no ownership
     /// transfer if the event cannot be queued.

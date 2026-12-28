@@ -1544,6 +1544,14 @@ test "server-created data offers publish densely and reuse only retired occurren
     }
     try expect(full);
     try expect(peer.outgoing.items.len > 8 * 1024);
+    const original_sequence = sequence.last_resource;
+    const original_slots = peer.server_resources.items.len;
+    const original_bytes = peer.outgoing.items.len;
+    try testing.expectError(error.ServerObjectLimit, peer.reserveIntroductions(peer.limits.server_objects + 1, 12));
+    try testing.expectError(error.OutputCapacity, peer.reserveIntroductions(2, 24));
+    try equal(original_sequence, sequence.last_resource);
+    try equal(original_slots, peer.server_resources.items.len);
+    try equal(original_bytes, peer.outgoing.items.len);
     try testing.expectError(error.OutputCapacity, peer.registerGlobal(server.Global.init(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager })));
     try expect(!peer.globalAvailable(23));
     try testing.expectError(error.OutputCapacity, (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }));
@@ -1552,6 +1560,8 @@ test "server-created data offers publish densely and reuse only retired occurren
     try peer.registerGlobal(server.Global.init(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
     try expect(peer.globalAvailable(23));
     try pump(&peer, conn);
+    try peer.reserveIntroductions(2, 128);
+    try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
     const first = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });
     try equal(@as(protocol.ObjectId, @fromBackingInt(protocol.ObjectId.server_start)), first.id);
     try equal(@as(u32, 3), peer.resource(first.id).?.version);
