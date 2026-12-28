@@ -1830,3 +1830,43 @@ test "real wrong-interface request is refused before its role handler" {
     try equal(@as(u32, 0), conn.protocolError().?.code);
     try equal(manager.id, conn.protocolError().?.object);
 }
+
+test "unsupported negotiated core request reports exact display invalid_method" {
+    const Probe = struct {
+        name: u32 = 0,
+        calls: usize = 0,
+        fn registry(self: *@This(), _: *Connection, _: wl.Registry, event: wl.Registry.Event) !void {
+            if (event == .global and std.mem.eql(u8, event.global.interface, wl.Seat.interface.name)) self.name = event.global.name;
+        }
+        fn request(_: *server.Peer, _: protocol.ObjectId, self: *@This(), _: wl.Seat.Request) !void {
+            self.calls += 1;
+        }
+    };
+    var sequence: server.DisplaySequence = .{};
+    var fds = try pair();
+    var peer = try server.Peer.adopt(&fds[1], testing.allocator, &sequence, .{});
+    defer peer.close();
+    var probe: Probe = .{};
+    try peer.registerGlobal(server.Global.init(9, wl.Seat, 7, &probe, .{ .request = Probe.request }));
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const session = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = session.display().stamp }).getRegistry(session);
+    try conn.setListener(registry, &probe, Probe.registry);
+    try pump(&peer, conn);
+    const seat = try registry.bind(session, probe.name, wl.Seat, 1);
+    try pump(&peer, conn);
+    // v1 cannot release a seat (introduced in v5). Exercise the real schema
+    // gate without bypassing or invoking the admitted role callback.
+    var bytes: [8]u8 = undefined;
+    (protocol.wire.Header{ .object = seat.id, .opcode = 3, .size = 8 }).encode(&bytes);
+    try write(fds[0], &bytes);
+    try peer.turn();
+    try peer.turn();
+    _ = try conn.readSome();
+    try testing.expectError(error.ProtocolError, conn.dispatchPending());
+    try equal(protocol.ObjectId.display, conn.protocolError().?.object);
+    try equal(@as(u32, 1), conn.protocolError().?.code);
+    try equal(@as(usize, 0), probe.calls);
+}

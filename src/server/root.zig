@@ -991,7 +991,7 @@ pub const Peer = struct {
             const admitted = live.resource;
             const iface = admitted.interface;
             if (h.opcode >= iface.requests.len or iface.requests[h.opcode].since > admitted.version)
-                return peer.refuse(h.object, 1, "unsupported request");
+                return peer.refuse(.display, 1, "unsupported request");
             const spec = iface.requests[h.opcode];
             const fd_count = spec.fdCount();
             if (peer.incoming_fd_count < fd_count) {
