@@ -517,14 +517,15 @@ test "independent system keyboard receives a real server-owned descriptor" {
         keymaps: usize = 0,
         received: [6]u8 = undefined,
         size: usize = 0,
-        cloexec: bool = false,
+        cloexec: bool = true,
+        ordered: bool = true,
 
         fn seat(peer: *server.Peer, object: Id, t: *@This(), request: wl.Seat.Request) !void {
             switch (request) {
                 .get_keyboard => |keyboard| {
                     try expect(try peer.admitResource(keyboard.id, wl.Keyboard, peer.resource(object).?.version, t, .{ .request = keyboardRequest }));
                     const stamp = peer.resource(keyboard.id).?.stamp;
-                    try (wl.Keyboard{ .id = keyboard.id, .stamp = stamp }).sendKeymap(peer, .xkb_v1, .{ .duplicate = t.fd }, 6);
+                    for (0..64) |index| try (wl.Keyboard{ .id = keyboard.id, .stamp = stamp }).sendKeymap(peer, .xkb_v1, .{ .duplicate = t.fd }, @intCast(6 + index));
                 },
                 .release => try peer.retireResource(object, peer.resource(object).?.stamp),
                 else => return error.UnexpectedRequest,
@@ -542,9 +543,12 @@ test "independent system keyboard receives a real server-owned descriptor" {
         fn keymap(context: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, fd: i32, length: u32) callconv(.c) void {
             const t: *@This() = @ptrCast(@alignCast(context));
             defer _ = linux.close(fd);
-            if (length != t.received.len) return;
+            if (length != t.received.len + t.keymaps) {
+                t.ordered = false;
+                return;
+            }
             const flags = linux.fcntl(fd, linux.F.GETFD, 0);
-            t.cloexec = linux.errno(flags) == .SUCCESS and flags & linux.FD_CLOEXEC != 0;
+            t.cloexec = t.cloexec and linux.errno(flags) == .SUCCESS and flags & linux.FD_CLOEXEC != 0;
             const n = linux.pread(fd, &t.received, t.received.len, 0);
             if (linux.errno(n) == .SUCCESS) {
                 t.size = n;
@@ -577,7 +581,9 @@ test "independent system keyboard receives a real server-owned descriptor" {
     const keyboard = c.wl_seat_get_keyboard(seat) orelse return error.Keyboard;
     try equal(@as(c_int, 0), c.wl_keyboard_add_listener(keyboard, &External.keyboard_listener, &external));
     try drive(&peer, display, &trace, 2);
-    try equal(@as(usize, 1), external.keymaps);
+    try equal(@as(usize, 64), external.keymaps);
+    try expect(external.ordered);
+    try expect(peer.outgoing_fds.items.len == 0 and peer.outgoing_marks.items.len == 0);
     try equal(@as(usize, 6), external.size);
     try std.testing.expectEqualStrings("keymap", &external.received);
     try expect(external.cloexec);

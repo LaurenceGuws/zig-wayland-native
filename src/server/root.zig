@@ -18,6 +18,7 @@ pub const Limits = struct {
     server_objects: usize = 64,
     globals: usize = 16,
     outgoing_bytes: usize = wire.max_message_size * 2,
+    outgoing_descriptors: usize = 256,
 };
 const global_name = 1;
 
@@ -110,6 +111,7 @@ pub const Global = struct {
 };
 
 const Announcement = struct { global: Global, removed: bool = false };
+const DescriptorMark = struct { end: usize, fds: usize };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
 /// The display's current authorization for a global. A bind rechecks this
@@ -166,8 +168,10 @@ pub const Peer = struct {
     active_destructor: ?protocol.Handle = null,
     outgoing: std.ArrayList(u8) = .empty,
     outgoing_head: usize = 0,
-    outgoing_fds: [wire.max_fds_out]Fd = undefined,
-    outgoing_fd_count: usize = 0,
+    outgoing_fds: std.ArrayList(Fd) = .empty,
+    outgoing_fd_head: usize = 0,
+    outgoing_marks: std.ArrayList(DescriptorMark) = .empty,
+    outgoing_mark_head: usize = 0,
     terminal: bool = false,
     test_trace_observer: if (testing_build) ?TraceObserver else void = if (testing_build) null else {},
     test_admission_fault: if (testing_build) ?AdmissionFault else void = if (testing_build) null else {},
@@ -271,7 +275,7 @@ pub const Peer = struct {
         peer.closeResources(peer.client_resources.items, 0);
         peer.closeResources(peer.server_resources.items, Id.server_start);
         peer.discardFds();
-        for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
+        for (peer.outgoing_fds.items[peer.outgoing_fd_head..]) |fd| _ = linux.close(fd);
         if (peer.fd >= 0) _ = linux.close(peer.fd);
         peer.freeStorage();
         peer.* = .{};
@@ -296,6 +300,8 @@ pub const Peer = struct {
             peer.server_resources.deinit(allocator);
             peer.globals.deinit(allocator);
             peer.outgoing.deinit(allocator);
+            peer.outgoing_fds.deinit(allocator);
+            peer.outgoing_marks.deinit(allocator);
         }
     }
 
@@ -398,9 +404,49 @@ pub const Peer = struct {
         if (peer.outgoing_head > 0 and bytes > peer.outgoing.capacity - peer.outgoing.items.len) {
             std.mem.copyForwards(u8, peer.outgoing.items[0..queued], peer.outgoing.items[peer.outgoing_head..]);
             peer.outgoing.shrinkRetainingCapacity(queued);
+            for (peer.outgoing_marks.items[peer.outgoing_mark_head..]) |*mark| mark.end -= peer.outgoing_head;
             peer.outgoing_head = 0;
         }
         try protocol.bounded.reserve(&peer.outgoing, peer.allocator.?, bytes, peer.limits.outgoing_bytes);
+    }
+
+    fn reserveDescriptors(peer: *Peer, count: usize) !void {
+        if (count == 0) return;
+        const live = peer.outgoing_fds.items.len - peer.outgoing_fd_head;
+        if (count > wire.max_fds_out or count > peer.limits.outgoing_descriptors - live) return error.OutputCapacity;
+        if (peer.outgoing_fd_head > 0 and count > peer.outgoing_fds.capacity - peer.outgoing_fds.items.len) {
+            std.mem.copyForwards(Fd, peer.outgoing_fds.items[0..live], peer.outgoing_fds.items[peer.outgoing_fd_head..]);
+            peer.outgoing_fds.shrinkRetainingCapacity(live);
+            for (peer.outgoing_marks.items[peer.outgoing_mark_head..]) |*mark| mark.fds -= peer.outgoing_fd_head;
+            peer.outgoing_fd_head = 0;
+        }
+        if (peer.outgoing_mark_head > 0 and peer.outgoing_marks.items.len == peer.outgoing_marks.capacity) {
+            const remaining = peer.outgoing_marks.items.len - peer.outgoing_mark_head;
+            std.mem.copyForwards(DescriptorMark, peer.outgoing_marks.items[0..remaining], peer.outgoing_marks.items[peer.outgoing_mark_head..]);
+            peer.outgoing_marks.shrinkRetainingCapacity(remaining);
+            peer.outgoing_mark_head = 0;
+        }
+        try protocol.bounded.reserve(&peer.outgoing_fds, peer.allocator.?, count, peer.limits.outgoing_descriptors);
+        try protocol.bounded.reserve(&peer.outgoing_marks, peer.allocator.?, 1, peer.limits.outgoing_descriptors);
+    }
+
+    const Batch = struct { bytes: []const u8, fds: []const Fd };
+
+    /// Attach at most one SCM_RIGHTS batch to a whole-message byte prefix.
+    /// A positive partial send transfers the entire descriptor prefix.
+    fn pendingBatch(peer: *const Peer) Batch {
+        const live = peer.outgoing_fds.items[peer.outgoing_fd_head..];
+        if (live.len <= wire.max_fds_out) return .{ .bytes = peer.outgoing.items[peer.outgoing_head..], .fds = live };
+        var end: usize = 0;
+        var count: usize = 0;
+        for (peer.outgoing_marks.items[peer.outgoing_mark_head..]) |mark| {
+            const next = mark.fds - peer.outgoing_fd_head;
+            if (next > wire.max_fds_out) break;
+            end = mark.end;
+            count = next;
+        }
+        std.debug.assert(end > peer.outgoing_head and count != 0);
+        return .{ .bytes = peer.outgoing.items[peer.outgoing_head..end], .fds = live[0..count] };
     }
 
     fn emit(peer: *Peer, id: Id, iface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg) !void {
@@ -418,22 +464,33 @@ pub const Peer = struct {
     }
 
     fn flush(peer: *Peer) !void {
-        const remaining = peer.outgoing.items[peer.outgoing_head..];
-        const progress = socket.send(peer.fd, remaining, peer.outgoing_fds[0..peer.outgoing_fd_count]) catch |err| {
+        const pending = peer.pendingBatch();
+        const progress = socket.send(peer.fd, pending.bytes, pending.fds) catch |err| {
             peer.close();
             return err;
         };
         switch (progress) {
             .transferred => |sent| {
-                std.debug.assert(sent.fds == peer.outgoing_fd_count);
-                for (peer.outgoing_fds[0..sent.fds]) |fd| _ = linux.close(fd);
-                peer.outgoing_fd_count = 0;
+                std.debug.assert(sent.fds == pending.fds.len);
+                for (pending.fds) |fd| _ = linux.close(fd);
+                peer.outgoing_fd_head += sent.fds;
                 peer.outgoing_head += sent.bytes;
+                while (peer.outgoing_mark_head < peer.outgoing_marks.items.len and peer.outgoing_marks.items[peer.outgoing_mark_head].fds <= peer.outgoing_fd_head) peer.outgoing_mark_head += 1;
+                if (peer.outgoing_mark_head == peer.outgoing_marks.items.len) {
+                    peer.outgoing_marks.clearRetainingCapacity();
+                    peer.outgoing_mark_head = 0;
+                }
+                if (peer.outgoing_fd_head == peer.outgoing_fds.items.len) {
+                    std.debug.assert(peer.outgoing_marks.items.len == 0);
+                    peer.outgoing_fds.clearRetainingCapacity();
+                    peer.outgoing_fd_head = 0;
+                }
             },
             .blocked, .interrupted => return,
             .idle => unreachable,
         }
         if (!peer.writable()) {
+            std.debug.assert(peer.outgoing_fds.items.len == 0);
             peer.outgoing_head = 0;
             peer.outgoing.clearRetainingCapacity();
             // On the same stream the ID can only be re-admitted in a later
@@ -750,7 +807,7 @@ pub const Peer = struct {
     fn claimedDescriptor(context: *anyopaque, fd: Fd) bool {
         const peer: *Peer = @ptrCast(@alignCast(context));
         if (std.mem.indexOfScalar(Fd, peer.incoming_fds[0..peer.incoming_fd_count], fd) != null or
-            std.mem.indexOfScalar(Fd, peer.outgoing_fds[0..peer.outgoing_fd_count], fd) != null) return true;
+            std.mem.indexOfScalar(Fd, peer.outgoing_fds.items[peer.outgoing_fd_head..], fd) != null) return true;
         return false;
     }
 
@@ -836,7 +893,7 @@ pub const Peer = struct {
         const spec = live.interface.events[opcode];
         if (spec.args.len != args.len or args.len > wire.max_args) return error.InvalidArgument;
         const fd_count = spec.fdCount();
-        if (fd_count > peer.outgoing_fds.len - peer.outgoing_fd_count) return error.OutputCapacity;
+        if (fd_count > wire.max_fds_out) return error.OutputCapacity;
         var wire_args: [wire.max_args]protocol.Arg = undefined;
         var sources: [wire.max_fds_out]protocol.SendFd = undefined;
         var next_fd: usize = 0;
@@ -884,14 +941,17 @@ pub const Peer = struct {
         const size = try wire.encodedSize(spec.args, wire_args[0..args.len]);
         const deletion_bytes: usize = if (spec.destructor and !id.isServer()) wire.header_size + 4 else 0;
         try peer.reserveOutput(@as(usize, size) + deletion_bytes);
+        try peer.reserveDescriptors(next_fd);
         var ops = socket.fd_ops;
         ops.protected_fd = peer.fd;
         ops.claimed = claimedDescriptor;
         ops.claim_context = peer;
-        try protocol.send_fd.prepare(ops, sources[0..next_fd], peer.outgoing_fds[peer.outgoing_fd_count..][0..next_fd]);
-        peer.outgoing_fd_count += next_fd;
+        var prepared: [wire.max_fds_out]Fd = undefined;
+        try protocol.send_fd.prepare(ops, sources[0..next_fd], prepared[0..next_fd]);
+        peer.outgoing_fds.appendSliceAssumeCapacity(prepared[0..next_fd]);
         protocol.send_fd.commitMoves(sources[0..next_fd]);
         wire.encode(peer.outgoing.addManyAsSliceAssumeCapacity(size), id, opcode, wire_args[0..args.len]);
+        if (next_fd != 0) peer.outgoing_marks.appendAssumeCapacity(.{ .end = peer.outgoing.items.len, .fds = peer.outgoing_fds.items.len });
         peer.trace(.{ .event = .{ .receiver = id, .interface = iface, .opcode = opcode, .args = wire_args[0..args.len] } });
         if (introduced) |index| {
             const child = peer.server_resources.items[index].reserved;
