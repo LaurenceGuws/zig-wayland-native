@@ -72,7 +72,7 @@ buffers: [buffer_limit]?Buffer = @splat(null),
 surfaces: [surface_limit]?Surface = @splat(null),
 
 pub fn open(fixture: *Fixture, source: *Fd) !void {
-    fixture.peer = try server.Peer.adopt(source);
+    fixture.peer = try server.Peer.adopt(source, std.testing.allocator, .{});
     errdefer fixture.peer.close();
     try fixture.peer.permitRequestDescriptors();
     try fixture.peer.registerGlobal(2, wl.Shm, 1, fixture, .{ .request = shmRequest, .bound = shmBound, .destroy = shmDestroyed });

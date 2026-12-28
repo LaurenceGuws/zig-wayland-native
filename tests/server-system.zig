@@ -72,7 +72,7 @@ fn drive(peer: *server.Peer, display: *c.struct_wl_display, trace: *Trace, seria
 test "system client binds registry retires it and reuses actual ID" {
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
     defer peer.close();
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
@@ -471,7 +471,7 @@ test "independent system client exercises caller-owned compositor and region han
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
     defer peer.close();
     var external: External = .{};
     try peer.registerGlobal(9, wl.Compositor, 1, &external, .{ .request = External.compositor });
@@ -545,7 +545,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
     defer peer.close();
     const fd = try makeBacking(4096);
     defer _ = linux.close(fd);
@@ -637,7 +637,7 @@ test "independent system data device receives and reuses an introduced server ID
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1]);
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
     defer peer.close();
     var external: External = .{};
     try peer.registerGlobal(21, wl.Seat, 7, &external, .{ .request = External.seat });

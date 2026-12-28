@@ -54,15 +54,18 @@ ownership or perform I/O.
 
 The `server` module is a separate Linux-only role, **not a compositor**.
 It takes exclusive ownership of a connected Unix stream explicitly supplied
-by its caller (`server.Peer.adopt`). `server.Listener.open` binds an explicitly
+by its caller (`server.Peer.adopt(source, allocator, limits)`). `server.Listener.open` binds an explicitly
 named local Unix path in the caller's trusted runtime directory; it refuses
 an existing path, accepts one nonblocking CLOEXEC descriptor at a time, and
 removes only its unchanged bound socket inode. The caller owns readiness and
 every peer's stable slot, not a hidden thread or reactor. Keep the peer at
 that address, do not copy it or retain descriptor aliases, and close it when
-finished. Each peer has independent
-bounded client object IDs (1 through 255), 64 server-created object slots,
-one 4 KiB incoming buffer and one 8 KiB outgoing buffer. The server reuses the protocol codec and generated interface
+finished. Each peer has explicit, allocator-backed client ID, server ID and
+global limits (qualification defaults: 255 addressable client IDs, 64 server
+IDs and 16 globals). The lists grow only for admitted entries, never eagerly
+to their limits; a real 300-resource client and allocation-refusal witnesses
+exercise the ownership. Each peer has one 4 KiB incoming buffer and one 8 KiB
+outgoing buffer. The server reuses the protocol codec and generated interface
 metadata, not the client's connection or object lifecycle. Each admitted
 resource records its actual interface, negotiated version and per-peer
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
@@ -147,9 +150,8 @@ The turn is nonblocking. Listener and peer expose level-triggered
 `pollInterest`; when the previous output batch drains, the peer dispatches
 its buffered request suffix before waiting for further ingress. Actual
 pathname clients prove multiple peer progress while a different peer's
-write is blocked. The caller supplies its own reactor; production resource
-limits, dynamic globals and the full compositor integration remain work to
-do. SHM and surface policy live only in the caller-owned test fixture, not the
+write is blocked. The caller supplies its own reactor; dynamic globals, configurable output queue capacity and the full compositor
+integration remain work to do. SHM and surface policy live only in the caller-owned test fixture, not the
 server module or a compositor implementation.
 
 ```console

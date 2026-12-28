@@ -14,6 +14,7 @@
 //! program can speak a protocol through `Session` with no socket at all.
 
 pub const wire = @import("wire.zig");
+pub const bounded = @import("bounded.zig");
 pub const core = @import("core.zig");
 pub const Interface = @import("Interface.zig");
 pub const ObjectMap = @import("ObjectMap.zig");

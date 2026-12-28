@@ -11,9 +11,13 @@ const Fd = protocol.Fd;
 const Id = protocol.ObjectId;
 pub const Listener = @import("listener.zig").Listener;
 
-/// A fixed per-connection bound; no sparse attacker-controlled allocation.
-pub const object_limit = 256;
-pub const server_object_limit = 64;
+/// Explicit per-peer admission limits. Storage grows only when actual
+/// resources are admitted, never eagerly to these maxima.
+pub const Limits = struct {
+    client_objects: usize = 256,
+    server_objects: usize = 64,
+    globals: usize = 16,
+};
 const global_name = 1;
 /// An admitted resource's actual protocol and negotiated version. A stamp
 /// distinguishes occurrences of the same wire ID within one live peer.
@@ -27,7 +31,6 @@ const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
 pub const DestroyReason = enum { retired, disconnected };
 const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
 const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque, destroy: ?Destroy };
-pub const global_limit = 16;
 const Global = struct {
     name: u32,
     interface: *const protocol.Interface,
@@ -43,10 +46,12 @@ const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 /// close it exactly once. No other thread or descriptor alias may access it.
 pub const Peer = struct {
     fd: Fd = -1,
-    resources: [object_limit + server_object_limit]Slot = @splat(.vacant),
+    allocator: ?std.mem.Allocator = null,
+    limits: Limits = .{},
+    client_resources: std.ArrayList(Slot) = .empty,
+    server_resources: std.ArrayList(Slot) = .empty,
     resource_stamp: u64 = 0,
-    globals: [global_limit]Global = undefined,
-    global_count: usize = 0,
+    globals: std.ArrayList(Global) = .empty,
     registry_started: bool = false,
     dispatching: bool = false,
     closing: bool = false,
@@ -67,9 +72,13 @@ pub const Peer = struct {
     terminal: bool = false,
 
     /// Validate and consume a caller-owned connected Unix stream.
-    pub fn adopt(source: *Fd) !Peer {
+    pub fn adopt(source: *Fd, allocator: std.mem.Allocator, limits: Limits) !Peer {
+        if (limits.client_objects < 2 or limits.client_objects > Id.server_start or
+            limits.server_objects > @as(usize, std.math.maxInt(u32) - Id.server_start) + 1 or limits.globals == 0)
+            return error.InvalidLimits;
         try socket.validate(source.*);
-        var peer: Peer = .{ .fd = source.* };
+        var peer: Peer = .{ .fd = source.*, .allocator = allocator, .limits = limits };
+        errdefer peer.freeStorage();
         try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
         try peer.registerGlobal(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest });
         source.* = -1;
@@ -93,18 +102,32 @@ pub const Peer = struct {
         peer.closing = true;
         peer.terminal = true;
         // Make each occurrence unavailable before its cleanup callback.
-        for (&peer.resources, 0..) |*slot, index| {
+        peer.closeResources(peer.client_resources.items, 0);
+        peer.closeResources(peer.server_resources.items, Id.server_start);
+        peer.discardFds();
+        for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
+        if (peer.fd >= 0) _ = linux.close(peer.fd);
+        peer.freeStorage();
+        peer.* = .{};
+    }
+
+    fn closeResources(peer: *Peer, slots: []Slot, base: u32) void {
+        for (slots, 0..) |*slot, index| {
             const live = switch (slot.*) {
                 .live => |value| value,
                 else => continue,
             };
             slot.* = .retiring;
-            if (live.destroy) |destroy| destroy(peer, idFor(index), live.resource, live.context, .disconnected);
+            if (live.destroy) |destroy| destroy(peer, @fromBackingInt(base + @as(u32, @intCast(index))), live.resource, live.context, .disconnected);
         }
-        peer.discardFds();
-        for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
-        if (peer.fd >= 0) _ = linux.close(peer.fd);
-        peer.* = .{};
+    }
+
+    fn freeStorage(peer: *Peer) void {
+        if (peer.allocator) |allocator| {
+            peer.client_resources.deinit(allocator);
+            peer.server_resources.deinit(allocator);
+            peer.globals.deinit(allocator);
+        }
     }
 
     pub fn writable(peer: *const Peer) bool {
@@ -193,9 +216,11 @@ pub const Peer = struct {
             peer.outgoing_len = 0;
             // On the same stream the ID can only be re-admitted in a later
             // turn, after its ordered delete_id has been sent.
-            for (&peer.resources) |*slot| if (slot.* == .retiring) {
-                slot.* = .vacant;
-            };
+            for ([_][]Slot{ peer.client_resources.items, peer.server_resources.items }) |slots| {
+                for (slots) |*slot| if (slot.* == .retiring) {
+                    slot.* = .vacant;
+                };
+            }
             if (peer.terminal) peer.close();
         }
     }
@@ -252,22 +277,15 @@ pub const Peer = struct {
         return live.resource;
     }
 
-    fn resourceIndex(id: Id) ?usize {
+    fn resourceSlot(peer: *const Peer, id: Id) ?*Slot {
         const raw = @backingInt(id);
-        if (id.isServer()) {
-            const index = raw - Id.server_start;
-            return if (index < server_object_limit) object_limit + index else null;
-        }
-        return if (raw < object_limit) raw else null;
-    }
-
-    fn idFor(index: usize) Id {
-        return @fromBackingInt(@as(u32, @intCast(if (index < object_limit) index else Id.server_start + index - object_limit)));
+        const slots, const index = if (id.isServer()) .{ peer.server_resources.items, raw - Id.server_start } else .{ peer.client_resources.items, raw };
+        return if (index < slots.len) &slots[index] else null;
     }
 
     fn liveResource(peer: *const Peer, id: Id) ?Live {
-        const index = resourceIndex(id) orelse return null;
-        return switch (peer.resources[index]) {
+        const slot = peer.resourceSlot(id) orelse return null;
+        return switch (slot.*) {
             .live => |value| value,
             else => null,
         };
@@ -290,11 +308,11 @@ pub const Peer = struct {
 
     fn validateNew(peer: *Peer, id: Id) !bool {
         const index = @backingInt(id);
-        if (index <= 1 or id.isServer() or (index < object_limit and peer.resources[index] != .vacant)) {
+        if (index <= 1 or id.isServer() or (if (peer.resourceSlot(id)) |slot| slot.* != .vacant else false)) {
             try peer.refuse(.display, 0, "invalid new object");
             return false;
         }
-        if (index >= object_limit) {
+        if (index >= peer.limits.client_objects) {
             try peer.refuse(.display, 2, "object limit");
             return false;
         }
@@ -347,7 +365,14 @@ pub const Peer = struct {
     }
 
     fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !void {
-        const slot = &peer.resources[resourceIndex(id).?];
+        std.debug.assert(!id.isServer());
+        const index = @backingInt(id);
+        if (index >= peer.client_resources.items.len) {
+            const additional = @as(usize, index) + 1 - peer.client_resources.items.len;
+            try protocol.bounded.reserve(&peer.client_resources, peer.allocator.?, additional, peer.limits.client_objects);
+            @memset(peer.client_resources.addManyAsSliceAssumeCapacity(additional), .vacant);
+        }
+        const slot = &peer.client_resources.items[index];
         std.debug.assert(slot.* == .vacant);
         slot.* = .{ .live = try peer.newLive(iface, version, handler, context, destroy) };
     }
@@ -375,13 +400,14 @@ pub const Peer = struct {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching or peer.registry_started) return error.RegistryStarted;
         if (name == 0 or version == 0 or version > T.interface.version) return error.InvalidGlobal;
-        for (peer.globals[0..peer.global_count]) |global| {
+        for (peer.globals.items) |global| {
             if (global.name == name) return error.InvalidGlobal;
         }
-        if (peer.global_count == global_limit) return error.GlobalLimit;
+        if (peer.globals.items.len == peer.limits.globals) return error.GlobalLimit;
+        try protocol.bounded.reserve(&peer.globals, peer.allocator.?, 1, peer.limits.globals);
         const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
         const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
-        peer.globals[peer.global_count] = .{
+        peer.globals.appendAssumeCapacity(.{
             .name = name,
             .interface = &T.interface,
             .version = version,
@@ -389,8 +415,7 @@ pub const Peer = struct {
             .context = contextPointer(context),
             .bound = bindHandler(@TypeOf(context), bound),
             .destroy = destroyHandler(@TypeOf(context), destroy),
-        };
-        peer.global_count += 1;
+        });
     }
 
     /// Allow descriptor-bearing client requests for a configured consumer.
@@ -445,14 +470,20 @@ pub const Peer = struct {
             position = i;
         }
         const at = position orelse return error.InvalidArgument;
-        const index = for (peer.resources[object_limit..], object_limit..) |slot, i| {
+        const index = for (peer.server_resources.items, 0..) |slot, i| {
             if (slot == .vacant) break i;
-        } else return error.ServerObjectLimit;
+        } else grow: {
+            if (peer.server_resources.items.len == peer.limits.server_objects) return error.ServerObjectLimit;
+            try protocol.bounded.reserve(&peer.server_resources, peer.allocator.?, 1, peer.limits.server_objects);
+            const next = peer.server_resources.items.len;
+            peer.server_resources.appendAssumeCapacity(.vacant);
+            break :grow next;
+        };
         const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
         const child = try peer.newLive(&T.interface, @min(live.version, T.interface.version), requestHandler(T, @TypeOf(context), callbacks.request), contextPointer(context), destroyHandler(@TypeOf(context), destroy));
-        const handle: protocol.Handle = .{ .id = idFor(index), .stamp = child.resource.stamp };
-        peer.resources[index] = .{ .reserved = child };
-        errdefer peer.resources[index] = .vacant;
+        const handle: protocol.Handle = .{ .id = @fromBackingInt(Id.server_start + @as(u32, @intCast(index))), .stamp = child.resource.stamp };
+        peer.server_resources.items[index] = .{ .reserved = child };
+        errdefer peer.server_resources.items[index] = .vacant;
         var values: [wire.max_args]protocol.request.Arg = undefined;
         @memcpy(values[0..at], args[0..at]);
         values[at] = .{ .new_id = handle };
@@ -497,8 +528,9 @@ pub const Peer = struct {
                 },
                 .new_id => |handle| blk: {
                     if (introduced != null or !handle.id.isServer()) return error.InvalidResource;
-                    const index = resourceIndex(handle.id) orelse return error.InvalidResource;
-                    const child = switch (peer.resources[index]) {
+                    const slot = peer.resourceSlot(handle.id) orelse return error.InvalidResource;
+                    const index = @backingInt(handle.id) - Id.server_start;
+                    const child = switch (slot.*) {
                         .reserved => |reserved| reserved.resource,
                         else => return error.InvalidResource,
                     };
@@ -528,8 +560,8 @@ pub const Peer = struct {
         wire.encode(peer.outgoing[peer.outgoing_len..][0..size], id, opcode, wire_args[0..args.len]);
         peer.outgoing_len += size;
         if (introduced) |index| {
-            const child = peer.resources[index].reserved;
-            peer.resources[index] = .{ .live = child };
+            const child = peer.server_resources.items[index].reserved;
+            peer.server_resources.items[index] = .{ .live = child };
         }
         if (spec.destructor) try peer.retire(id);
     }
@@ -548,7 +580,7 @@ pub const Peer = struct {
     fn retire(peer: *Peer, id: Id) !void {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
         if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
-        peer.resources[resourceIndex(id).?] = if (id.isServer() and !peer.writable()) .vacant else .retiring;
+        peer.resourceSlot(id).?.* = if (id.isServer() and !peer.writable()) .vacant else .retiring;
         if (live.destroy) |destroy| destroy(peer, id, live.resource, live.context, .retired);
     }
 
@@ -604,7 +636,7 @@ pub const Peer = struct {
                 const id = registry.registry;
                 if (try peer.admitResource(id, wl.Registry, 1, null, .{ .request = registryRequest })) {
                     peer.registry_started = true;
-                    for (peer.globals[0..peer.global_count]) |global| {
+                    for (peer.globals.items) |global| {
                         try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
                     }
                 }
@@ -618,7 +650,7 @@ pub const Peer = struct {
 
     fn registryRequest(peer: *Peer, object: Id, request: wl.Registry.Request) !void {
         const bind = request.bind;
-        const global = for (peer.globals[0..peer.global_count]) |candidate| {
+        const global = for (peer.globals.items) |candidate| {
             if (candidate.name == bind.name and std.mem.eql(u8, candidate.interface.name, bind.id.interface)) break candidate;
         } else return peer.refuse(object, 0, "unknown global or version");
         if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
