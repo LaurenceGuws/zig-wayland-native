@@ -249,7 +249,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "server", .module = server }, .{ .name = "wayland_client_abi", .module = system_client_abi.createModule() } },
+        .imports = &.{
+            .{ .name = "server", .module = server },
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "wayland-protocols", .module = minimal_bindings },
+            .{ .name = "wayland_client_abi", .module = system_client_abi.createModule() },
+        },
     });
     system_client.linkSystemLibrary("wayland-client", .{});
     const system_server_tests = b.addTest(.{ .use_llvm = true, .use_lld = false, .root_module = system_client });

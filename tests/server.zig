@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const server = @import("server");
 const client = @import("client");
 const wl = @import("wayland-protocols").wl;
+const xdg = @import("wayland-protocols").xdg;
 const Connection = client.Connection;
 const equal = testing.expectEqual;
 const expect = testing.expect;
@@ -1047,4 +1048,94 @@ test "private surface does not fabricate frame callback delivery" {
     try equal(protocol.ObjectId.display, conn.protocolError().?.object);
     try equal(@as(u32, 1), conn.protocolError().?.code);
     try equal(@as(usize, 0), trace.done);
+}
+
+test "caller-owned global dispatches typed requests at its negotiated version" {
+    const External = struct {
+        name: u32 = 0,
+        advertised: u32 = 0,
+        bound_version: u32 = 0,
+        stamp: u64 = 0,
+        ping: u32 = 0,
+        pongs: usize = 0,
+
+        fn registry(t: *@This(), _: *Connection, _: wl.Registry, event: wl.Registry.Event) !void {
+            switch (event) {
+                .global => |global| {
+                    if (std.mem.eql(u8, global.interface, xdg.WmBase.interface.name)) {
+                        t.name = global.name;
+                        t.advertised = global.version;
+                    }
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+
+        fn bound(peer: *server.Peer, id: protocol.ObjectId, version: u32, t: *@This()) !void {
+            try testing.expectError(error.Reentrant, peer.turn());
+            t.bound_version = version;
+            t.stamp = peer.resource(id).?.stamp;
+            try peer.sendEvent(id, t.stamp, 0, &.{.{ .uint = 19 }});
+        }
+
+        fn request(peer: *server.Peer, id: protocol.ObjectId, t: *@This(), value: xdg.WmBase.Request) !void {
+            switch (value) {
+                .pong => |pong| {
+                    try equal(@as(u32, 19), pong.serial);
+                    t.pongs += 1;
+                },
+                .destroy => try peer.retireResource(id, t.stamp),
+                else => return error.UnexpectedRequest,
+            }
+        }
+
+        fn onPing(t: *@This(), _: *Connection, _: xdg.WmBase, value: xdg.WmBase.Event) !void {
+            t.ping = value.ping.serial;
+        }
+    };
+
+    var fds = try pair();
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var trace: External = .{};
+    try testing.expectError(error.NoRequest, peer.admitResource(@fromBackingInt(5), xdg.WmBase, 1, &trace, External.request));
+    try peer.registerGlobal(9, xdg.WmBase, 3, &trace, External.request, External.bound);
+    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 3, &trace, External.request, External.bound));
+    const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+    defer owner.deinit();
+    const conn = owner.conn;
+    const s = conn.requests();
+    const registry = try (wl.Display{ .id = .display, .stamp = s.display().stamp }).getRegistry(s);
+    try conn.setListener(registry, &trace, External.registry);
+    try pump(&peer, conn);
+    try equal(@as(u32, 9), trace.name);
+    try equal(@as(u32, 3), trace.advertised);
+    try testing.expectError(error.RegistryStarted, peer.registerGlobal(10, xdg.WmBase, 1, &trace, External.request, External.bound));
+    const first = try registry.bind(s, trace.name, xdg.WmBase, 2);
+    try conn.setListener(first, &trace, External.onPing);
+    try pump(&peer, conn);
+    try equal(@as(u32, 2), trace.bound_version);
+    try equal(@as(u32, 19), trace.ping);
+    try equal(@as(u32, 2), peer.resource(first.id).?.version);
+    const old_stamp = trace.stamp;
+    try testing.expectError(error.InvalidOpcode, peer.sendEvent(first.id, old_stamp, 65535, &.{}));
+    try first.pong(s, trace.ping);
+    try pump(&peer, conn);
+    try equal(@as(usize, 1), trace.pongs);
+    try first.destroy(s);
+    try pump(&peer, conn);
+    try expect(peer.resource(first.id) == null);
+    const second = try registry.bind(s, trace.name, xdg.WmBase, 1);
+    try equal(first.id, second.id);
+    try conn.setListener(second, &trace, External.onPing);
+    try pump(&peer, conn);
+    try expect(trace.stamp != old_stamp);
+    try equal(@as(u32, 1), trace.bound_version);
+    try testing.expectError(error.InvalidResource, peer.sendEvent(second.id, old_stamp, 0, &.{.{ .uint = 20 }}));
+    try testing.expectError(error.InvalidResource, peer.retireResource(second.id, old_stamp));
+    try second.pong(s, trace.ping);
+    try second.destroy(s);
+    try pump(&peer, conn);
+    try equal(@as(usize, 2), trace.pongs);
+    try expect(peer.resource(second.id) == null);
 }

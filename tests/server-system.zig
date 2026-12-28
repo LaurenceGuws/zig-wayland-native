@@ -3,6 +3,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const c = @import("wayland_client_abi");
 const server = @import("server");
+const Id = @import("protocol").ObjectId;
+const wl = @import("wayland-protocols").wl;
 const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
 const Trace = struct {
@@ -413,4 +415,70 @@ test "system client observes pending replacement, commit, detach and final surfa
     try drive(&peer, display, &trace, 13);
     try equal(@as(usize, 1), br.count);
     try equal(@as(c_int, 0), c.wl_display_get_error(display));
+}
+
+test "independent system client exercises caller-owned compositor and region handlers" {
+    const External = struct {
+        regions: usize = 0,
+        additions: usize = 0,
+        destroys: usize = 0,
+        stamp: u64 = 0,
+
+        fn compositor(peer: *server.Peer, _: Id, t: *@This(), request: wl.Compositor.Request) !void {
+            switch (request) {
+                .create_region => |create| {
+                    try expect(try peer.admitResource(create.id, wl.Region, 1, t, region));
+                    t.stamp = peer.resource(create.id).?.stamp;
+                    t.regions += 1;
+                },
+                else => return error.UnexpectedRequest,
+            }
+        }
+
+        fn region(peer: *server.Peer, object: Id, t: *@This(), request: wl.Region.Request) !void {
+            switch (request) {
+                .add => |add| {
+                    try equal(@as(i32, -5), add.x);
+                    try equal(@as(i32, 7), add.y);
+                    try equal(@as(i32, 90), add.width);
+                    try equal(@as(i32, 41), add.height);
+                    t.additions += 1;
+                },
+                .destroy => {
+                    try peer.retireResource(object, t.stamp);
+                    t.destroys += 1;
+                },
+                else => return error.UnexpectedRequest,
+            }
+        }
+    };
+
+    var fds: [2]i32 = undefined;
+    try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    var peer = try server.Peer.adopt(&fds[1]);
+    defer peer.close();
+    var external: External = .{};
+    try peer.registerGlobal(9, wl.Compositor, 1, &external, External.compositor, null);
+    const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
+    defer c.wl_display_disconnect(display);
+    var trace: Trace = .{};
+    const registry = c.wl_display_get_registry(display) orelse return error.Registry;
+    defer c.wl_registry_destroy(registry);
+    try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
+    try drive(&peer, display, &trace, 1);
+    try equal(@as(u32, 9), trace.compositor_name);
+    const compositor: *c.struct_wl_compositor = @ptrCast(c.wl_registry_bind(registry, trace.compositor_name, &c.wl_compositor_interface, 1) orelse return error.Compositor);
+    defer c.wl_compositor_destroy(compositor);
+    const region = c.wl_compositor_create_region(compositor) orelse return error.Region;
+    const id: Id = @fromBackingInt(c.wl_proxy_get_id(@ptrCast(region)));
+    c.wl_region_add(region, -5, 7, 90, 41);
+    try drive(&peer, display, &trace, 2);
+    try equal(@as(usize, 1), external.regions);
+    try equal(@as(usize, 1), external.additions);
+    try equal(&wl.Region.interface, peer.resource(id).?.interface);
+    try equal(external.stamp, peer.resource(id).?.stamp);
+    c.wl_region_destroy(region);
+    try drive(&peer, display, &trace, 3);
+    try equal(@as(usize, 1), external.destroys);
+    try expect(peer.resource(id) == null);
 }

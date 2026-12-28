@@ -1,5 +1,5 @@
-//! Experimental server role for explicitly adopted private Unix stream peers.
-//! This is not a compositor, a listener, or a general protocol dispatcher.
+//! Experimental server transport for explicitly adopted Unix stream peers.
+//! Protocol roles may register typed handlers; no compositor or listener.
 const std = @import("std");
 const linux = std.os.linux;
 const protocol = @import("protocol");
@@ -22,7 +22,19 @@ pub const Resource = struct {
     version: u32,
     stamp: u64,
 };
-const Slot = union(enum) { vacant, live: Resource, retiring };
+const Handler = *const fn (*Peer, Id, u32, u16, []const u8, []const Fd, ?*anyopaque) anyerror!void;
+const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
+const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque };
+pub const global_limit = 16;
+const Global = struct {
+    name: u32,
+    interface: *const protocol.Interface,
+    version: u32,
+    handler: Handler,
+    context: ?*anyopaque,
+    bound: ?Bind,
+};
+const Slot = union(enum) { vacant, live: Live, retiring };
 
 /// Private SHM backing admission, not a renderer. Slots retain independent
 /// wire-pool and buffer references until their final owning resource retires.
@@ -87,6 +99,10 @@ pub const Peer = struct {
     fd: Fd = -1,
     resources: [object_limit]Slot = @splat(.vacant),
     resource_stamp: u64 = 0,
+    globals: [global_limit]Global = undefined,
+    global_count: usize = 0,
+    registry_started: bool = false,
+    dispatching: bool = false,
     incoming: [wire.max_message_size]u8 = undefined,
     incoming_len: usize = 0,
     incoming_fds: [wire.max_fds_out]Fd = undefined,
@@ -105,7 +121,8 @@ pub const Peer = struct {
     pub fn adopt(source: *Fd) !Peer {
         try socket.validate(source.*);
         var peer: Peer = .{ .fd = source.* };
-        try peer.installResource(.display, &wl.Display.interface, 1);
+        try peer.installResource(.display, wl.Display, 1, null, displayRequest);
+        try peer.registerGlobal(global_name, wl.Fixes, 1, null, fixesRequest, null);
         source.* = -1;
         return peer;
     }
@@ -113,7 +130,10 @@ pub const Peer = struct {
     /// Explicit private SHM lifetime experiment: wl_shm is otherwise absent.
     pub fn adoptShmPools(source: *Fd) !Peer {
         var peer = try adopt(source);
+        errdefer peer.close();
         peer.shm_pools = true;
+        try peer.registerGlobal(shm_name, wl.Shm, 1, null, shmRequest, shmBound);
+        try peer.registerGlobal(compositor_name, wl.Compositor, 1, null, compositorRequest, null);
         return peer;
     }
 
@@ -140,6 +160,7 @@ pub const Peer = struct {
     /// One nonblocking turn. Queue and flush ordered events before admitting
     /// further ingress; a short write retains the exact unsent suffix.
     pub fn turn(peer: *Peer) !void {
+        if (peer.dispatching) return error.Reentrant;
         if (peer.fd < 0) return error.ConnectionClosed;
         if (peer.writable()) {
             try peer.flush();
@@ -246,6 +267,11 @@ pub const Peer = struct {
     /// Read-only observation of a currently live resource. A retiring
     /// resource cannot be resolved or re-admitted until ordered delete_id.
     pub fn resource(peer: *const Peer, id: Id) ?Resource {
+        const live = peer.liveResource(id) orelse return null;
+        return live.resource;
+    }
+
+    fn liveResource(peer: *const Peer, id: Id) ?Live {
         const index = @backingInt(id);
         if (index >= object_limit) return null;
         return switch (peer.resources[index]) {
@@ -267,17 +293,97 @@ pub const Peer = struct {
         return true;
     }
 
-    fn installResource(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32) !void {
+    fn contextPointer(context: anytype) ?*anyopaque {
+        return if (@TypeOf(context) == @TypeOf(null)) null else @ptrCast(context);
+    }
+
+    fn requestHandler(comptime T: type, comptime Context: type, comptime handler: anytype) Handler {
+        return struct {
+            fn dispatchRequest(p: *Peer, object: Id, ver: u32, opcode: u16, payload: []const u8, fds: []const Fd, raw: ?*anyopaque) anyerror!void {
+                const request = T.Request.decode(opcode, ver, payload, fds) catch return p.refuse(object, 1, "invalid arguments");
+                if (comptime Context == @TypeOf(null)) return handler(p, object, request);
+                return handler(p, object, @as(Context, @ptrCast(@alignCast(raw.?))), request);
+            }
+        }.dispatchRequest;
+    }
+
+    fn bindHandler(comptime Context: type, comptime bound: anytype) ?Bind {
+        if (comptime @TypeOf(bound) == @TypeOf(null)) return null;
+        return struct {
+            fn bind(p: *Peer, object: Id, version: u32, raw: ?*anyopaque) anyerror!void {
+                if (comptime Context == @TypeOf(null)) return bound(p, object, version);
+                return bound(p, object, version, @as(Context, @ptrCast(@alignCast(raw.?))));
+            }
+        }.bind;
+    }
+
+    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque) !void {
         const slot = &peer.resources[@backingInt(id)];
         std.debug.assert(slot.* == .vacant and version > 0 and version <= iface.version);
         peer.resource_stamp = std.math.add(u64, peer.resource_stamp, 1) catch return error.ResourceIdentityExhausted;
-        slot.* = .{ .live = .{ .interface = iface, .version = version, .stamp = peer.resource_stamp } };
+        slot.* = .{ .live = .{
+            .resource = .{ .interface = iface, .version = version, .stamp = peer.resource_stamp },
+            .handler = handler,
+            .context = context,
+        } };
     }
 
-    fn admit(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32) !bool {
+    fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime handler: anytype) !void {
+        try peer.install(id, &T.interface, version, requestHandler(T, @TypeOf(context), handler), contextPointer(context));
+    }
+
+    /// Admit a client-created wire ID after the protocol role validates its
+    /// request. A non-null context is an exclusively borrowed stable pointer.
+    pub fn admitResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime handler: anytype) !bool {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (!peer.dispatching) return error.NoRequest;
         if (!try peer.validateNew(id)) return false;
-        try peer.installResource(id, iface, version);
+        if (version == 0 or version > T.interface.version) return error.InvalidVersion;
+        try peer.installResource(id, T, version, context, handler);
         return true;
+    }
+
+    /// Register one static global before any registry is exposed. A bind
+    /// installs its exact resource before invoking the optional bound callback.
+    /// The supplied context remains borrowed for the live peer.
+    pub fn registerGlobal(peer: *Peer, name: u32, comptime T: type, version: u32, context: anytype, comptime handler: anytype, comptime bound: anytype) !void {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (peer.dispatching or peer.registry_started) return error.RegistryStarted;
+        if (name == 0 or version == 0 or version > T.interface.version) return error.InvalidGlobal;
+        for (peer.globals[0..peer.global_count]) |global| {
+            if (global.name == name) return error.InvalidGlobal;
+        }
+        if (peer.global_count == global_limit) return error.GlobalLimit;
+        peer.globals[peer.global_count] = .{
+            .name = name,
+            .interface = &T.interface,
+            .version = version,
+            .handler = requestHandler(T, @TypeOf(context), handler),
+            .context = contextPointer(context),
+            .bound = bindHandler(@TypeOf(context), bound),
+        };
+        peer.global_count += 1;
+    }
+
+    /// Queue a scalar event for the exact still-live occurrence, not an ID
+    /// reused by another resource. Descriptor and object events are excluded.
+    pub fn sendEvent(peer: *Peer, id: Id, stamp: u64, opcode: u16, args: []const protocol.Arg) !void {
+        const live = peer.resource(id) orelse return error.InvalidResource;
+        if (live.stamp != stamp or peer.terminal) return error.InvalidResource;
+        if (opcode >= live.interface.events.len or live.interface.events[opcode].since > live.version) return error.InvalidOpcode;
+        const spec = live.interface.events[opcode];
+        if (spec.fdCount() != 0) return error.DescriptorEventUnsupported;
+        for (spec.args) |arg| switch (arg.kind) {
+            .object, .new_id => return error.ObjectEventUnsupported,
+            else => {},
+        };
+        try peer.emit(id, live.interface, opcode, args);
+    }
+
+    pub fn retireResource(peer: *Peer, id: Id, stamp: u64) !void {
+        const live = peer.resource(id) orelse return error.InvalidResource;
+        if (id == .display or live.stamp != stamp or peer.terminal) return error.InvalidResource;
+        try peer.retire(id);
     }
 
     fn findPool(peer: *const Peer, id: Id) ?usize {
@@ -347,7 +453,7 @@ pub const Peer = struct {
             if (slot.* == null) break slot;
         } else return peer.refuse(.display, 2, "surface limit");
         if (!try peer.validateNew(id)) return;
-        try peer.installResource(id, &wl.Surface.interface, 1);
+        try peer.installResource(id, wl.Surface, 1, null, surfaceRequest);
         slot.* = .{ .id = id };
     }
 
@@ -431,7 +537,7 @@ pub const Peer = struct {
             if (slot.* == null) break slot;
         } else return peer.refuse(.display, 2, "buffer limit");
         if (!try peer.validateNew(new_id)) return;
-        try peer.installResource(new_id, &wl.Buffer.interface, 1);
+        try peer.installResource(new_id, wl.Buffer, 1, null, bufferRequest);
         slot.* = .{ .id = new_id, .backing = backing, .offset = start, .width = w, .height = h, .stride = row_stride, .format = pixel_format };
         pool.buffer_refs += 1;
     }
@@ -446,7 +552,7 @@ pub const Peer = struct {
         std.debug.assert(peer.incoming_fd_count > 0 and peer.incoming_fds[0] == fd);
         const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
         errdefer _ = linux.munmap(memory.ptr, memory.len);
-        try peer.installResource(id, &wl.ShmPool.interface, 1);
+        try peer.installResource(id, wl.ShmPool, 1, null, poolRequest);
         slot.* = .{ .id = id, .fd = fd, .memory = memory };
         // Ownership passes from the FIFO to this exact pool once, only after
         // the mapping and object admission both succeeded.
@@ -482,7 +588,8 @@ pub const Peer = struct {
             if (h.size < wire.header_size or h.size > wire.max_message_size or h.size % 4 != 0)
                 return peer.refuse(.display, 1, "invalid message size");
             if (peer.incoming_len < h.size) return;
-            const admitted = peer.resource(h.object) orelse return peer.refuse(.display, 0, "unknown object");
+            const live = peer.liveResource(h.object) orelse return peer.refuse(.display, 0, "unknown object");
+            const admitted = live.resource;
             const iface = admitted.interface;
             if (h.opcode >= iface.requests.len or iface.requests[h.opcode].since > admitted.version)
                 return peer.refuse(h.object, 1, "unsupported request");
@@ -494,88 +601,101 @@ pub const Peer = struct {
             }
             const payload = peer.incoming[wire.header_size..h.size];
             const fds = peer.incoming_fds[0..fd_count];
-            // The scanner decodes the exact request at the negotiated version.
-            // The role still owns admission, reference checks and side effects.
-            if (iface == &wl.Display.interface) {
-                const request = wl.Display.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                switch (request) {
-                    .sync => |sync| {
-                        const id = sync.callback;
-                        if (try peer.admit(id, &wl.Callback.interface, 1)) {
-                            peer.serial +%= 1;
-                            try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
-                            try peer.retire(id);
-                        }
-                    },
-                    .get_registry => |registry| {
-                        const id = registry.registry;
-                        if (try peer.admit(id, &wl.Registry.interface, 1)) {
-                            try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global_name }, .{ .string = wl.Fixes.interface.name }, .{ .uint = 1 } });
-                            if (peer.shm_pools) {
-                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = shm_name }, .{ .string = wl.Shm.interface.name }, .{ .uint = 1 } });
-                                try peer.emit(id, &core.registry, 0, &.{ .{ .uint = compositor_name }, .{ .string = wl.Compositor.interface.name }, .{ .uint = 1 } });
-                            }
-                        }
-                    },
-                }
-            } else if (iface == &wl.Registry.interface) {
-                const request = wl.Registry.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                const bind = request.bind;
-                if (bind.id.version != 1) return peer.refuse(h.object, 0, "unknown global or version");
-                const id = bind.id.id;
-                const name = bind.id.interface;
-                if (bind.name == global_name and std.mem.eql(u8, name, wl.Fixes.interface.name)) {
-                    _ = try peer.admit(id, &wl.Fixes.interface, bind.id.version);
-                } else if (peer.shm_pools and bind.name == shm_name and std.mem.eql(u8, name, wl.Shm.interface.name)) {
-                    if (try peer.admit(id, &wl.Shm.interface, bind.id.version)) {
-                        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
-                        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
-                    }
-                } else if (peer.shm_pools and bind.name == compositor_name and std.mem.eql(u8, name, wl.Compositor.interface.name)) {
-                    _ = try peer.admit(id, &wl.Compositor.interface, bind.id.version);
-                } else return peer.refuse(h.object, 0, "unknown global or version");
-            } else if (iface == &wl.Fixes.interface) {
-                const request = wl.Fixes.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                switch (request) {
-                    .destroy => try peer.retire(h.object),
-                    .destroy_registry => |destroy| {
-                        const registry = peer.resource(destroy.registry) orelse return peer.refuse(h.object, 0, "unknown registry");
-                        if (registry.interface != &wl.Registry.interface) return peer.refuse(h.object, 0, "unknown registry");
-                        try peer.retire(destroy.registry);
-                    },
-                    else => unreachable,
-                }
-            } else if (iface == &wl.Shm.interface) {
-                const request = wl.Shm.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                const pool = request.create_pool;
-                try peer.createPool(h.object, pool.id, pool.fd, pool.size);
-            } else if (iface == &wl.ShmPool.interface) {
-                const request = wl.ShmPool.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                switch (request) {
-                    .create_buffer => |buffer| try peer.createBuffer(h.object, buffer.id, buffer.offset, buffer.width, buffer.height, buffer.stride, buffer.format),
-                    .destroy => try peer.destroyPool(h.object),
-                    .resize => |resize| try peer.resizePool(h.object, resize.size),
-                }
-            } else if (iface == &wl.Buffer.interface) {
-                _ = wl.Buffer.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                try peer.destroyBuffer(h.object);
-            } else if (iface == &wl.Compositor.interface) {
-                const request = wl.Compositor.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                switch (request) {
-                    .create_surface => |surface| try peer.createSurface(surface.id),
-                    else => return peer.refuse(.display, 1, "region unsupported"),
-                }
-            } else if (iface == &wl.Surface.interface) {
-                const request = wl.Surface.Request.decode(h.opcode, admitted.version, payload, fds) catch return peer.refuse(h.object, 1, "invalid arguments");
-                switch (request) {
-                    .destroy => try peer.destroySurface(h.object),
-                    .attach => |attachment| try peer.attach(h.object, attachment.buffer, attachment.x, attachment.y),
-                    .commit => try peer.commitSurface(h.object),
-                    else => return peer.refuse(.display, 1, "surface request unsupported"),
-                }
-            } else unreachable;
+            {
+                peer.dispatching = true;
+                defer peer.dispatching = false;
+                try live.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.context);
+            }
             peer.incoming_len -= h.size;
             std.mem.copyForwards(u8, peer.incoming[0..peer.incoming_len], peer.incoming[h.size..][0..peer.incoming_len]);
+        }
+    }
+
+    fn displayRequest(peer: *Peer, _: Id, request: wl.Display.Request) !void {
+        switch (request) {
+            .sync => |sync| {
+                const id = sync.callback;
+                if (try peer.admitResource(id, wl.Callback, 1, null, callbackRequest)) {
+                    peer.serial +%= 1;
+                    try peer.emit(id, &core.callback, 0, &.{.{ .uint = peer.serial }});
+                    try peer.retire(id);
+                }
+            },
+            .get_registry => |registry| {
+                const id = registry.registry;
+                if (try peer.admitResource(id, wl.Registry, 1, null, registryRequest)) {
+                    peer.registry_started = true;
+                    for (peer.globals[0..peer.global_count]) |global| {
+                        try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
+                    }
+                }
+            },
+        }
+    }
+
+    fn callbackRequest(_: *Peer, _: Id, _: wl.Callback.Request) !void {
+        return error.InvalidOpcode;
+    }
+
+    fn registryRequest(peer: *Peer, object: Id, request: wl.Registry.Request) !void {
+        const bind = request.bind;
+        const global = for (peer.globals[0..peer.global_count]) |candidate| {
+            if (candidate.name == bind.name and std.mem.eql(u8, candidate.interface.name, bind.id.interface)) break candidate;
+        } else return peer.refuse(object, 0, "unknown global or version");
+        if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
+        const id = bind.id.id;
+        if (!try peer.validateNew(id)) return;
+        try peer.install(id, global.interface, bind.id.version, global.handler, global.context);
+        if (global.bound) |bound| try bound(peer, id, bind.id.version, global.context);
+    }
+
+    fn shmBound(peer: *Peer, id: Id, _: u32) !void {
+        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
+        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
+    }
+
+    fn fixesRequest(peer: *Peer, object: Id, request: wl.Fixes.Request) !void {
+        switch (request) {
+            .destroy => try peer.retire(object),
+            .destroy_registry => |destroy| {
+                const registry = peer.resource(destroy.registry) orelse return peer.refuse(object, 0, "unknown registry");
+                if (registry.interface != &wl.Registry.interface) return peer.refuse(object, 0, "unknown registry");
+                try peer.retire(destroy.registry);
+            },
+            else => unreachable,
+        }
+    }
+
+    fn shmRequest(peer: *Peer, object: Id, request: wl.Shm.Request) !void {
+        const pool = request.create_pool;
+        try peer.createPool(object, pool.id, pool.fd, pool.size);
+    }
+
+    fn poolRequest(peer: *Peer, object: Id, request: wl.ShmPool.Request) !void {
+        switch (request) {
+            .create_buffer => |buffer| try peer.createBuffer(object, buffer.id, buffer.offset, buffer.width, buffer.height, buffer.stride, buffer.format),
+            .destroy => try peer.destroyPool(object),
+            .resize => |resize| try peer.resizePool(object, resize.size),
+        }
+    }
+
+    fn bufferRequest(peer: *Peer, object: Id, _: wl.Buffer.Request) !void {
+        try peer.destroyBuffer(object);
+    }
+
+    fn compositorRequest(peer: *Peer, _: Id, request: wl.Compositor.Request) !void {
+        switch (request) {
+            .create_surface => |surface| try peer.createSurface(surface.id),
+            else => return peer.refuse(.display, 1, "region unsupported"),
+        }
+    }
+
+    fn surfaceRequest(peer: *Peer, object: Id, request: wl.Surface.Request) !void {
+        switch (request) {
+            .destroy => try peer.destroySurface(object),
+            .attach => |attachment| try peer.attach(object, attachment.buffer, attachment.x, attachment.y),
+            .commit => try peer.commitSurface(object),
+            else => return peer.refuse(.display, 1, "surface request unsupported"),
         }
     }
 };

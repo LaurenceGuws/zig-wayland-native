@@ -64,6 +64,19 @@ resource records its actual interface, negotiated version and per-peer
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
 has been sent. All supported requests use the generated typed decoder.
 
+Callers may register bounded static globals on an adopted peer before its first
+registry is exposed. The actual interface, advertised version, typed request
+handler and optional bind callback form the registration; a bind installs the
+negotiated resource before invoking the callback. A context is a caller-owned
+stable pointer borrowed for the peer lifetime, absent for handlers that do
+not need one. Child resources use `admitResource`, and scalar-only events and
+explicit retirement use `sendEvent` and `retireResource` with the exact occurrence
+stamp. Event descriptors and object-bearing events are not yet admitted by
+this API. Context destruction on disconnect, dynamic global removal and
+server-created IDs remain to be implemented. Native XDG ping/pong and an
+independent libwayland-client compositor/region actor exercise the same
+registration and dispatch path outside the built-in private fixture roles.
+
 Supported in this prototype: display sync and registry creation, discovery
 and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,
 ordered callback completion and delete_id, protocol refusal and disconnect.
