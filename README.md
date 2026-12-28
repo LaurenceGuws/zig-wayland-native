@@ -90,8 +90,10 @@ resource records its actual interface, negotiated version and display-wide
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
 has been sent. All supported requests use the generated typed decoder.
 
-Callers register bounded globals with increasing, never-reused names. Each
-registration announces the global to every existing live registry, with
+A caller declares each global once with `server.Global.init(name, Type,
+version, context, callbacks)` and registers that same declaration on each
+authorized peer. The caller chooses increasing, never-reused names;
+registration announces the global to every existing live registry of that peer, with
 queue capacity reserved for the complete batch before publication. The actual
 interface, advertised version, typed request handler and optional bind/cleanup
 callbacks form the registration; a bind

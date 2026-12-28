@@ -76,8 +76,8 @@ pub fn open(fixture: *Fixture, source: *Fd) !void {
     fixture.peer = try server.Peer.adopt(source, std.testing.allocator, &fixture.sequence, .{});
     errdefer fixture.peer.close();
     try fixture.peer.permitRequestDescriptors();
-    try fixture.peer.registerGlobal(2, wl.Shm, 1, fixture, .{ .request = shmRequest, .bound = shmBound, .destroy = shmDestroyed });
-    try fixture.peer.registerGlobal(3, wl.Compositor, 1, fixture, .{ .request = compositorRequest });
+    try fixture.peer.registerGlobal(server.Global.init(2, wl.Shm, 1, fixture, .{ .request = shmRequest, .bound = shmBound, .destroy = shmDestroyed }));
+    try fixture.peer.registerGlobal(server.Global.init(3, wl.Compositor, 1, fixture, .{ .request = compositorRequest }));
 }
 
 fn cleanup(fixture: *Fixture) void {

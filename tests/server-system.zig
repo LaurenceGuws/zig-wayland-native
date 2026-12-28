@@ -485,7 +485,7 @@ test "independent system client exercises caller-owned compositor and region han
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var external: External = .{};
-    try peer.registerGlobal(9, wl.Compositor, 1, &external, .{ .request = External.compositor });
+    try peer.registerGlobal(server.Global.init(9, wl.Compositor, 1, &external, .{ .request = External.compositor }));
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};
@@ -563,7 +563,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
     defer _ = linux.close(fd);
     try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
     var external: External = .{ .fd = fd };
-    try peer.registerGlobal(13, wl.Seat, 7, &external, .{ .request = External.seat, .bound = External.bound });
+    try peer.registerGlobal(server.Global.init(13, wl.Seat, 7, &external, .{ .request = External.seat, .bound = External.bound }));
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};
@@ -653,8 +653,8 @@ test "independent system data device receives and reuses an introduced server ID
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var external: External = .{};
-    try peer.registerGlobal(21, wl.Seat, 7, &external, .{ .request = External.seat });
-    try peer.registerGlobal(22, wl.DataDeviceManager, 3, &external, .{ .request = External.manager });
+    try peer.registerGlobal(server.Global.init(21, wl.Seat, 7, &external, .{ .request = External.seat }));
+    try peer.registerGlobal(server.Global.init(22, wl.DataDeviceManager, 3, &external, .{ .request = External.manager }));
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};
@@ -732,7 +732,7 @@ test "independent registries see dynamic global withdrawal and racing bind" {
     try equal(@as(c_int, 0), c.wl_registry_add_listener(rb, &Trace.registry_listener, &b));
     try drive(&peer, display, &a, 1);
     try equal(@as(usize, 0), a.output_announcements);
-    try peer.registerGlobal(41, wl.Output, 3, &external, .{ .request = External.request, .bound = External.bound });
+    try peer.registerGlobal(server.Global.init(41, wl.Output, 3, &external, .{ .request = External.request, .bound = External.bound }));
     try expect(peer.globalAvailable(41));
     try std.testing.expectError(error.GlobalStillActive, peer.destroyGlobal(41));
     try drive(&peer, display, &a, 2);
@@ -756,8 +756,8 @@ test "independent registries see dynamic global withdrawal and racing bind" {
     try equal(@as(usize, 0), fresh.output_announcements);
     // The fixture knows all queued client requests have now drained.
     try peer.destroyGlobal(41);
-    try std.testing.expectError(error.InvalidGlobal, peer.registerGlobal(41, wl.Output, 3, &external, .{ .request = External.request }));
-    try peer.registerGlobal(42, wl.Output, 3, &external, .{ .request = External.request });
+    try std.testing.expectError(error.InvalidGlobal, peer.registerGlobal(server.Global.init(41, wl.Output, 3, &external, .{ .request = External.request })));
+    try peer.registerGlobal(server.Global.init(42, wl.Output, 3, &external, .{ .request = External.request }));
     try drive(&peer, display, &a, 6);
     try equal(@as(usize, 2), a.output_announcements);
     try equal(@as(usize, 2), b.output_announcements);

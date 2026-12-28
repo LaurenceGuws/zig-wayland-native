@@ -125,6 +125,14 @@ test "independent peers and explicit registry/global error" {
     defer pa.close();
     var pb = try server.Peer.adopt(&b[1], std.testing.allocator, &sequence, .{});
     defer pb.close();
+    const Shared = struct {
+        fn request(_: *server.Peer, _: protocol.ObjectId, _: wl.Shm.Request) !void {
+            return error.UnexpectedRequest;
+        }
+    };
+    const global = server.Global.init(9, wl.Shm, 1, null, .{ .request = Shared.request });
+    try pa.registerGlobal(global);
+    try pb.registerGlobal(global);
     const ca = try client.TestOwner.fromFd(testing.allocator, testing.io, a[0]);
     defer ca.deinit();
     const cb = try client.TestOwner.fromFd(testing.allocator, testing.io, b[0]);
@@ -144,6 +152,8 @@ test "independent peers and explicit registry/global error" {
     const a_ref = pa.resolve(registry.id, wl.Registry).?;
     const b_ref = pb.resolve(other_registry.id, wl.Registry).?;
     try equal(a_ref.id, b_ref.id);
+    try equal(@as(u32, 9), trace.shm_name);
+    try equal(trace.shm_name, other_trace.shm_name);
     try expect(a_ref.stamp != b_ref.stamp);
     try expect(pa.resolve(registry.id, wl.Callback) == null);
     try testing.expectError(error.InvalidResource, a_ref.sendGlobalRemove(&pb, other_trace.name));
@@ -1161,8 +1171,8 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     defer peer.close();
     var trace: External = .{};
     try testing.expectError(error.NoRequest, peer.admitResource(@fromBackingInt(5), xdg.WmBase, 1, &trace, .{ .request = External.request }));
-    try peer.registerGlobal(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed });
-    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
+    try peer.registerGlobal(server.Global.init(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
+    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(server.Global.init(9, xdg.WmBase, 3, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed })));
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     var owner_live = true;
     defer if (owner_live) owner.deinit();
@@ -1173,7 +1183,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     try pump(&peer, conn);
     try equal(@as(u32, 9), trace.name);
     try equal(@as(u32, 3), trace.advertised);
-    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(9, xdg.WmBase, 1, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed }));
+    try testing.expectError(error.InvalidGlobal, peer.registerGlobal(server.Global.init(9, xdg.WmBase, 1, &trace, .{ .request = External.request, .bound = External.bound, .destroy = External.destroyed })));
     const first = try registry.bind(s, trace.name, xdg.WmBase, 2);
     try conn.setListener(first, &trace, External.onPing);
     try pump(&peer, conn);
@@ -1277,7 +1287,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var trace: External = .{};
-    try peer.registerGlobal(11, wl.Seat, 7, &trace, .{ .request = External.seat, .bound = External.bound });
+    try peer.registerGlobal(server.Global.init(11, wl.Seat, 7, &trace, .{ .request = External.seat, .bound = External.bound }));
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
@@ -1391,7 +1401,7 @@ test "caller-owned request handler can take only its current descriptor" {
     defer peer.close();
     var trace: External = .{};
     try peer.permitRequestDescriptors();
-    try peer.registerGlobal(12, wl.Shm, 1, &trace, .{ .request = External.shmRequest });
+    try peer.registerGlobal(server.Global.init(12, wl.Shm, 1, &trace, .{ .request = External.shmRequest }));
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
@@ -1502,8 +1512,8 @@ test "server-created data offers publish densely and reuse only retired occurren
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{ .outgoing_bytes = 16 * 1024 });
     defer peer.close();
     var trace: External = .{};
-    try peer.registerGlobal(21, wl.Seat, 7, &trace, .{ .request = External.seat });
-    try peer.registerGlobal(22, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager });
+    try peer.registerGlobal(server.Global.init(21, wl.Seat, 7, &trace, .{ .request = External.seat }));
+    try peer.registerGlobal(server.Global.init(22, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
@@ -1530,12 +1540,12 @@ test "server-created data offers publish densely and reuse only retired occurren
     }
     try expect(full);
     try expect(peer.outgoing.items.len > 8 * 1024);
-    try testing.expectError(error.OutputCapacity, peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
+    try testing.expectError(error.OutputCapacity, peer.registerGlobal(server.Global.init(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager })));
     try expect(!peer.globalAvailable(23));
     try testing.expectError(error.OutputCapacity, (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed }));
     try expect(peer.resource(@fromBackingInt(protocol.ObjectId.server_start)) == null);
     try pump(&peer, conn);
-    try peer.registerGlobal(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager });
+    try peer.registerGlobal(server.Global.init(23, wl.DataDeviceManager, 3, &trace, .{ .request = External.manager }));
     try expect(peer.globalAvailable(23));
     try pump(&peer, conn);
     const first = try (wl.DataDevice{ .id = parent.id, .stamp = parent.stamp }).sendDataOffer(&peer, &trace, .{ .request = External.offerRequest, .destroy = External.offerDestroyed });

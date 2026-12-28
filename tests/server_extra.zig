@@ -53,7 +53,7 @@ test "consumer bindings identify actual core and extension resources on one peer
     defer peer.close();
     try std.testing.expect(peer.resource(.display).?.interface == &wl.Display.interface);
     var trace: Trace = .{};
-    try peer.registerGlobal(9, Dmabuf, 3, &trace, .{ .request = Trace.request, .bound = Trace.bound });
+    try peer.registerGlobal(server.Global.init(9, Dmabuf, 3, &trace, .{ .request = Trace.request, .bound = Trace.bound }));
     const owner = try client.TestOwner.fromFd(std.testing.allocator, std.testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;

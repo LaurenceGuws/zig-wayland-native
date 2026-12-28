@@ -44,7 +44,9 @@ const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
 pub const DestroyReason = enum { retired, disconnected };
 const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
 const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque, destroy: ?Destroy };
-const Global = struct {
+/// A display-owned global declaration, reusable for every admitted peer
+/// that may see it. The caller chooses its monotonic name and owns context.
+pub const Global = struct {
     name: u32,
     interface: *const protocol.Interface,
     version: u32,
@@ -52,8 +54,24 @@ const Global = struct {
     context: ?*anyopaque,
     bound: ?Bind,
     destroy: ?Destroy,
-    removed: bool = false,
+
+    /// Describe one typed global without allocating storage or announcing it.
+    pub fn init(name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) Global {
+        const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
+        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
+        return .{
+            .name = name,
+            .interface = &T.interface,
+            .version = version,
+            .handler = Peer.requestHandler(T, @TypeOf(context), callbacks.request),
+            .context = Peer.contextPointer(context),
+            .bound = Peer.bindHandler(@TypeOf(context), bound),
+            .destroy = Peer.destroyHandler(@TypeOf(context), destroy),
+        };
+    }
 };
+
+const Announcement = struct { global: Global, removed: bool = false };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
 /// One exclusively transferred peer. The owner must keep this value stable and
@@ -65,7 +83,7 @@ pub const Peer = struct {
     client_resources: std.ArrayList(Slot) = .empty,
     server_resources: std.ArrayList(Slot) = .empty,
     resource_sequence: ?*ResourceSequence = null,
-    globals: std.ArrayList(Global) = .empty,
+    globals: std.ArrayList(Announcement) = .empty,
     highest_global_name: u32 = 0,
     registry_started: bool = false,
     dispatching: bool = false,
@@ -95,7 +113,7 @@ pub const Peer = struct {
         var peer: Peer = .{ .fd = source.*, .allocator = allocator, .resource_sequence = sequence, .limits = limits };
         errdefer peer.freeStorage();
         try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
-        try peer.registerGlobal(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest });
+        try peer.registerGlobal(Global.init(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest }));
         source.* = -1;
         return peer;
     }
@@ -453,26 +471,16 @@ pub const Peer = struct {
     /// Register a never-reused global name and announce it to all currently
     /// live registries. A bind installs the negotiated resource before the
     /// optional bound callback. The context remains caller-owned.
-    pub fn registerGlobal(peer: *Peer, name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
+    pub fn registerGlobal(peer: *Peer, global: Global) !void {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching) return error.Reentrant;
-        if (name <= peer.highest_global_name or version == 0 or version > T.interface.version) return error.InvalidGlobal;
+        if (global.name <= peer.highest_global_name or global.version == 0 or global.version > global.interface.version) return error.InvalidGlobal;
         if (peer.globals.items.len == peer.limits.globals) return error.GlobalLimit;
-        const args: []const protocol.Arg = &.{ .{ .uint = name }, .{ .string = T.interface.name }, .{ .uint = version } };
+        const args: []const protocol.Arg = &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } };
         try peer.reserveRegistryEvent(0, args);
         try protocol.bounded.reserve(&peer.globals, peer.allocator.?, 1, peer.limits.globals);
-        const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
-        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
-        peer.globals.appendAssumeCapacity(.{
-            .name = name,
-            .interface = &T.interface,
-            .version = version,
-            .handler = requestHandler(T, @TypeOf(context), callbacks.request),
-            .context = contextPointer(context),
-            .bound = bindHandler(@TypeOf(context), bound),
-            .destroy = destroyHandler(@TypeOf(context), destroy),
-        });
-        peer.highest_global_name = name;
+        peer.globals.appendAssumeCapacity(.{ .global = global });
+        peer.highest_global_name = global.name;
         try peer.emitRegistryEvent(0, args);
     }
 
@@ -482,18 +490,18 @@ pub const Peer = struct {
     pub fn withdrawGlobal(peer: *Peer, name: u32) !void {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching) return error.Reentrant;
-        const global = for (peer.globals.items) |*candidate| {
-            if (candidate.name == name and !candidate.removed) break candidate;
+        const announcement = for (peer.globals.items) |*candidate| {
+            if (candidate.global.name == name and !candidate.removed) break candidate;
         } else return error.InvalidGlobal;
         const args: []const protocol.Arg = &.{.{ .uint = name }};
         try peer.reserveRegistryEvent(1, args);
-        global.removed = true;
+        announcement.removed = true;
         try peer.emitRegistryEvent(1, args);
     }
 
     pub fn globalAvailable(peer: *const Peer, name: u32) bool {
-        for (peer.globals.items) |global| {
-            if (global.name == name) return !global.removed;
+        for (peer.globals.items) |announcement| {
+            if (announcement.global.name == name) return !announcement.removed;
         }
         return false;
     }
@@ -504,9 +512,9 @@ pub const Peer = struct {
     pub fn destroyGlobal(peer: *Peer, name: u32) !void {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (peer.dispatching) return error.Reentrant;
-        for (peer.globals.items, 0..) |global, index| {
-            if (global.name != name) continue;
-            if (!global.removed) return error.GlobalStillActive;
+        for (peer.globals.items, 0..) |announcement, index| {
+            if (announcement.global.name != name) continue;
+            if (!announcement.removed) return error.GlobalStillActive;
             _ = peer.globals.orderedRemove(index);
             return;
         }
@@ -731,8 +739,9 @@ pub const Peer = struct {
                 const id = registry.registry;
                 if (try peer.admitResource(id, wl.Registry, 1, null, .{ .request = registryRequest })) {
                     peer.registry_started = true;
-                    for (peer.globals.items) |global| {
-                        if (global.removed) continue;
+                    for (peer.globals.items) |announcement| {
+                        if (announcement.removed) continue;
+                        const global = announcement.global;
                         try peer.emit(id, &core.registry, 0, &.{ .{ .uint = global.name }, .{ .string = global.interface.name }, .{ .uint = global.version } });
                     }
                 }
@@ -747,7 +756,7 @@ pub const Peer = struct {
     fn registryRequest(peer: *Peer, object: Id, request: wl.Registry.Request) !void {
         const bind = request.bind;
         const global = for (peer.globals.items) |candidate| {
-            if (candidate.name == bind.name and std.mem.eql(u8, candidate.interface.name, bind.id.interface)) break candidate;
+            if (candidate.global.name == bind.name and std.mem.eql(u8, candidate.global.interface.name, bind.id.interface)) break candidate.global;
         } else return peer.refuse(object, 0, "unknown global or version");
         if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
         const id = bind.id.id;
