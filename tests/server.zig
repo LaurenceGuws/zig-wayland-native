@@ -4,6 +4,7 @@ const testing = std.testing;
 const linux = std.os.linux;
 const protocol = @import("protocol");
 const server = @import("server");
+const Fixture = @import("server_fixture.zig");
 const client = @import("client");
 const wl = @import("wayland-protocols").wl;
 const xdg = @import("wayland-protocols").xdg;
@@ -279,8 +280,8 @@ fn backing(size: usize) !i32 {
 const PoolWitness = struct {
     fd: i32,
     address: [*]u8,
-    fn get(peer: *const server.Peer, id: protocol.ObjectId) !PoolWitness {
-        for (peer.pools) |slot| if (slot != null and slot.?.id == id) {
+    fn get(fixture: *const Fixture, id: protocol.ObjectId) !PoolWitness {
+        for (fixture.pools) |slot| if (slot != null and slot.?.id == id) {
             return .{ .fd = slot.?.fd, .address = slot.?.memory.ptr };
         };
         return error.MissingPool;
@@ -328,12 +329,14 @@ fn shmBind(peer: *server.Peer, conn: *Connection) !wl.Shm {
 
 test "typed pool accepts duplicate and move in order, resizes, retires and disconnects" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     var owner: ?*client.TestOwner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer if (owner) |value| value.deinit();
     const conn = owner.?.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     const original = try backing(8192);
     defer _ = linux.close(original);
     var transferred = try backing(4096);
@@ -349,12 +352,12 @@ test "typed pool accepts duplicate and move in order, resizes, retires and disco
     try conn.setListener(callback, &trace, Trace.sync);
     const second = try shm.createPool(s, .{ .move = &transferred }, 4096);
     try equal(@as(i32, -1), transferred);
-    try pump(&peer, conn);
+    try pump(peer, conn);
     try equal(@as(usize, 1), trace.done);
-    try equal(@as(?usize, 4096), peer.poolSize(first.id));
-    try equal(@as(?usize, 4096), peer.poolSize(second.id));
-    const a = try PoolWitness.get(&peer, first.id);
-    const b = try PoolWitness.get(&peer, second.id);
+    try equal(@as(?usize, 4096), fixture.poolSize(first.id));
+    try equal(@as(?usize, 4096), fixture.poolSize(second.id));
+    const a = try PoolWitness.get(&fixture, first.id);
+    const b = try PoolWitness.get(&fixture, second.id);
     try expect(a.fd != b.fd and a.fd != original);
     try a.live();
     try b.live();
@@ -363,8 +366,8 @@ test "typed pool accepts duplicate and move in order, resizes, retires and disco
     try first.resize(s, 8192);
     try conn.flush();
     try peer.turn();
-    try equal(@as(?usize, 8192), peer.poolSize(first.id));
-    const resized = try PoolWitness.get(&peer, first.id);
+    try equal(@as(?usize, 8192), fixture.poolSize(first.id));
+    const resized = try PoolWitness.get(&fixture, first.id);
     try equal(a.fd, resized.fd);
     try expect(a.address != resized.address);
     var page: [1]u8 = undefined;
@@ -374,11 +377,11 @@ test "typed pool accepts duplicate and move in order, resizes, retires and disco
     try first.destroy(s);
     try conn.flush();
     try peer.turn();
-    try equal(@as(?usize, null), peer.poolSize(first.id));
+    try equal(@as(?usize, null), fixture.poolSize(first.id));
     try resized.retired();
     try b.live();
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
-    try pump(&peer, conn);
+    try pump(peer, conn);
     // No destroy request for the second pool: disconnect retires its mapping
     // and descriptor once, independently from the first pool's lifecycle.
     owner.?.deinit();
@@ -389,12 +392,14 @@ test "typed pool accepts duplicate and move in order, resizes, retires and disco
 
 test "non-regular backing is refused and transferred pipe endpoint closes" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     var pipe: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true }));
     defer _ = linux.close(pipe[0]);
@@ -408,7 +413,7 @@ test "non-regular backing is refused and transferred pipe endpoint closes" {
     try equal(linux.E.AGAIN, linux.errno(linux.read(pipe[0], &byte, 1)));
     try peer.turn();
     try equal(@as(usize, 0), linux.read(pipe[0], &byte, 1));
-    try equal(@as(?usize, null), peer.poolSize(pool.id));
+    try equal(@as(?usize, null), fixture.poolSize(pool.id));
     try peer.turn();
     _ = try conn.readSome();
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
@@ -418,12 +423,14 @@ test "non-regular backing is refused and transferred pipe endpoint closes" {
 
 test "undersized pool backing refuses actual typed request" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
         _ = linux.close(fd);
@@ -432,7 +439,7 @@ test "undersized pool backing refuses actual typed request" {
     try equal(@as(i32, -1), fd);
     try conn.flush();
     try peer.turn();
-    try equal(@as(?usize, null), peer.poolSize(pool.id));
+    try equal(@as(?usize, null), fixture.poolSize(pool.id));
     try equal(@as(usize, 0), peer.incoming_fd_count);
     try peer.turn();
     _ = try conn.readSome();
@@ -442,8 +449,10 @@ test "undersized pool backing refuses actual typed request" {
 
 test "fragmented pool request retains queued FD until complete request" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     defer _ = linux.close(fds[0]);
     var request: [128]u8 = undefined;
     const registry: protocol.ObjectId = @fromBackingInt(@intCast(2));
@@ -476,14 +485,14 @@ test "fragmented pool request retains queued FD until complete request" {
     original = -1;
     try peer.turn();
     try equal(@as(usize, 1), peer.incoming_fd_count);
-    try equal(@as(?usize, null), peer.poolSize(pool));
+    try equal(@as(?usize, null), fixture.poolSize(pool));
     const queued = peer.incoming_fds[0];
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(queued, linux.F.GETFD, 0)));
     try write(fds[0], request[5..pool_size]);
     try peer.turn();
     try equal(@as(usize, 0), peer.incoming_fd_count);
-    try equal(@as(?usize, 4096), peer.poolSize(pool));
-    const witness = try PoolWitness.get(&peer, pool);
+    try equal(@as(?usize, 4096), fixture.poolSize(pool));
+    const witness = try PoolWitness.get(&fixture, pool);
     try equal(queued, witness.fd);
     try witness.live();
     peer.close();
@@ -492,8 +501,10 @@ test "fragmented pool request retains queued FD until complete request" {
 
 test "malformed fragmented request closes queued descriptor before fatal reply" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     defer _ = linux.close(fds[0]);
     var pipe: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true }));
@@ -521,27 +532,29 @@ test "malformed fragmented request closes queued descriptor before fatal reply" 
 
 test "pool capacity refusal retires every exact existing pool" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     const original = try backing(4096);
     defer _ = linux.close(original);
-    var pools: [server.pool_limit]wl.ShmPool = undefined;
+    var pools: [Fixture.pool_limit]wl.ShmPool = undefined;
     for (&pools) |*pool| pool.* = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
-    try pump(&peer, conn);
-    var witnesses: [server.pool_limit]PoolWitness = undefined;
+    try pump(peer, conn);
+    var witnesses: [Fixture.pool_limit]PoolWitness = undefined;
     for (&witnesses, pools) |*witness, pool| {
-        witness.* = try PoolWitness.get(&peer, pool.id);
+        witness.* = try PoolWitness.get(&fixture, pool.id);
         try witness.live();
     }
     const refused = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
-    try equal(@as(?usize, null), peer.poolSize(refused.id));
+    try equal(@as(?usize, null), fixture.poolSize(refused.id));
     try equal(@as(usize, 0), peer.incoming_fd_count);
     try peer.turn();
     for (witnesses) |witness| try witness.retired();
@@ -551,19 +564,21 @@ test "pool capacity refusal retires every exact existing pool" {
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
 }
 
-fn bufferIndex(peer: *const server.Peer, id: protocol.ObjectId) !usize {
-    for (peer.buffers, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+fn bufferIndex(fixture: *const Fixture, id: protocol.ObjectId) !usize {
+    for (fixture.buffers, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
     return error.MissingBuffer;
 }
 
 test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and final buffer retirement" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     var owner: ?*client.TestOwner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer if (owner) |value| value.deinit();
     const conn = owner.?.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     const s = conn.requests();
     const original = try backing(8192);
     defer _ = linux.close(original);
@@ -575,32 +590,32 @@ test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and
     const pool = try shm.createPool(s, .{ .duplicate = original }, 4096);
     const a = try pool.createBuffer(s, 0, 16, 16, 64, .argb8888);
     const b = try pool.createBuffer(s, 1024, 16, 16, 64, .xrgb8888);
-    try pump(&peer, conn);
-    const before = try PoolWitness.get(&peer, pool.id);
-    const ai = try bufferIndex(&peer, a.id);
-    const bi = try bufferIndex(&peer, b.id);
-    const backing_index = peer.buffers[ai].?.backing;
-    try equal(backing_index, peer.buffers[bi].?.backing);
-    try equal(wl.Shm.Format.argb8888, peer.buffers[ai].?.format);
-    try equal(wl.Shm.Format.xrgb8888, peer.buffers[bi].?.format);
-    try equal(@as(usize, 2), peer.pools[backing_index].?.buffer_refs);
-    try equal(@as(usize, 1024), peer.buffers[bi].?.offset);
+    try pump(peer, conn);
+    const before = try PoolWitness.get(&fixture, pool.id);
+    const ai = try bufferIndex(&fixture, a.id);
+    const bi = try bufferIndex(&fixture, b.id);
+    const backing_index = fixture.buffers[ai].?.backing;
+    try equal(backing_index, fixture.buffers[bi].?.backing);
+    try equal(wl.Shm.Format.argb8888, fixture.buffers[ai].?.format);
+    try equal(wl.Shm.Format.xrgb8888, fixture.buffers[bi].?.format);
+    try equal(@as(usize, 2), fixture.pools[backing_index].?.buffer_refs);
+    try equal(@as(usize, 1024), fixture.buffers[bi].?.offset);
 
     try pool.resize(s, 8192);
-    try pump(&peer, conn);
-    const resized = try PoolWitness.get(&peer, pool.id);
+    try pump(peer, conn);
+    const resized = try PoolWitness.get(&fixture, pool.id);
     try equal(before.fd, resized.fd);
     try expect(before.address != resized.address);
-    try equal(backing_index, peer.buffers[ai].?.backing);
-    try equal(backing_index, peer.buffers[bi].?.backing);
+    try equal(backing_index, fixture.buffers[ai].?.backing);
+    try equal(backing_index, fixture.buffers[bi].?.backing);
     // Fixture-only readback of the exact bytes written by the independent
     // local backing creator, never a product mapping access/render.
-    try testing.expectEqualSlices(u8, &marker_a, peer.pools[backing_index].?.memory[0..4]);
-    try testing.expectEqualSlices(u8, &marker_b, peer.pools[backing_index].?.memory[1024..1028]);
+    try testing.expectEqualSlices(u8, &marker_a, fixture.pools[backing_index].?.memory[0..4]);
+    try testing.expectEqualSlices(u8, &marker_b, fixture.pools[backing_index].?.memory[1024..1028]);
     try pool.destroy(s);
-    try pump(&peer, conn);
-    try equal(@as(?usize, null), peer.poolSize(pool.id));
-    try expect(peer.pools[backing_index].?.id == null);
+    try pump(peer, conn);
+    try equal(@as(?usize, null), fixture.poolSize(pool.id));
+    try expect(fixture.pools[backing_index].?.id == null);
     try resized.live();
 
     var fresh_fd = try backing(4096);
@@ -610,28 +625,28 @@ test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and
     const replacement = try shm.createPool(s, .{ .move = &fresh_fd }, 4096);
     try equal(pool.id, replacement.id);
     try expect(pool.stamp != replacement.stamp);
-    try pump(&peer, conn);
-    const fresh = try PoolWitness.get(&peer, replacement.id);
+    try pump(peer, conn);
+    const fresh = try PoolWitness.get(&fixture, replacement.id);
     try expect(fresh.fd != resized.fd);
     try a.destroy(s);
-    try pump(&peer, conn);
-    try equal(@as(usize, 1), peer.pools[backing_index].?.buffer_refs);
+    try pump(peer, conn);
+    try equal(@as(usize, 1), fixture.pools[backing_index].?.buffer_refs);
     try resized.live();
     const replacement_buffer = try replacement.createBuffer(s, 0, 16, 16, 64, .xrgb8888);
     try equal(a.id, replacement_buffer.id);
     try expect(a.stamp != replacement_buffer.stamp);
-    try pump(&peer, conn);
-    try expect(peer.buffers[try bufferIndex(&peer, replacement_buffer.id)].?.backing != backing_index);
+    try pump(peer, conn);
+    try expect(fixture.buffers[try bufferIndex(&fixture, replacement_buffer.id)].?.backing != backing_index);
     try b.destroy(s);
     try conn.flush();
     try peer.turn();
-    try expect(peer.pools[backing_index] == null);
+    try expect(fixture.pools[backing_index] == null);
     try resized.retired();
     try fresh.live();
-    try pump(&peer, conn);
+    try pump(peer, conn);
 
     try replacement.destroy(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
     try fresh.live();
     // Buffer-owned backing survives its wire pool and is dropped on EOF.
     owner.?.deinit();
@@ -643,25 +658,27 @@ test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and
 const InvalidBuffer = enum { format, extent, stride, offset, dimensions };
 fn invalidBuffer(kind: InvalidBuffer) !void {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 4096);
-    try pump(&peer, conn);
-    const witness = try PoolWitness.get(&peer, pool.id);
+    try pump(peer, conn);
+    const witness = try PoolWitness.get(&fixture, pool.id);
     try witness.live();
     const buffer = try pool.createBuffer(conn.requests(), if (kind == .offset) -1 else if (kind == .extent) 4080 else 0, if (kind == .dimensions) 0 else 8, 8, if (kind == .stride) 31 else 32, if (kind == .format) @fromBackingInt(2) else .argb8888);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
-    try testing.expectError(error.MissingBuffer, bufferIndex(&peer, buffer.id));
+    try testing.expectError(error.MissingBuffer, bufferIndex(&fixture, buffer.id));
     try peer.turn();
     try witness.retired();
     _ = try conn.readSome();
@@ -687,28 +704,30 @@ test "zero geometry refuses before buffer birth" {
 
 test "actual bounded buffer count refuses excess and retires one shared backing" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 4096);
-    var buffers: [server.buffer_limit]wl.Buffer = undefined;
+    var buffers: [Fixture.buffer_limit]wl.Buffer = undefined;
     for (&buffers) |*buffer| buffer.* = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
-    try pump(&peer, conn);
-    const witness = try PoolWitness.get(&peer, pool.id);
-    const index = peer.buffers[try bufferIndex(&peer, buffers[0].id)].?.backing;
-    try equal(server.buffer_limit, peer.pools[index].?.buffer_refs);
+    try pump(peer, conn);
+    const witness = try PoolWitness.get(&fixture, pool.id);
+    const index = fixture.buffers[try bufferIndex(&fixture, buffers[0].id)].?.backing;
+    try equal(Fixture.buffer_limit, fixture.pools[index].?.buffer_refs);
     const refused = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
-    try testing.expectError(error.MissingBuffer, bufferIndex(&peer, refused.id));
+    try testing.expectError(error.MissingBuffer, bufferIndex(&fixture, refused.id));
     try peer.turn();
     try witness.retired();
     _ = try conn.readSome();
@@ -718,30 +737,32 @@ test "actual bounded buffer count refuses excess and retires one shared backing"
 
 test "detached buffer-owned backings still consume the exact backing limit" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
     const original = try backing(4096);
     defer _ = linux.close(original);
-    var witnesses: [server.pool_limit]PoolWitness = undefined;
+    var witnesses: [Fixture.pool_limit]PoolWitness = undefined;
     for (&witnesses) |*witness| {
         const pool = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
         _ = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
-        try pump(&peer, conn);
-        witness.* = try PoolWitness.get(&peer, pool.id);
+        try pump(peer, conn);
+        witness.* = try PoolWitness.get(&fixture, pool.id);
         try pool.destroy(conn.requests());
-        try pump(&peer, conn);
-        try equal(@as(?usize, null), peer.poolSize(pool.id));
+        try pump(peer, conn);
+        try equal(@as(?usize, null), fixture.poolSize(pool.id));
         try witness.live();
     }
     const refused = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
-    try equal(@as(?usize, null), peer.poolSize(refused.id));
+    try equal(@as(?usize, null), fixture.poolSize(refused.id));
     try peer.turn();
     for (witnesses) |witness| try witness.retired();
     _ = try conn.readSome();
@@ -761,8 +782,8 @@ fn compositorBind(peer: *server.Peer, conn: *Connection) !wl.Compositor {
     return registry.bind(s, trace.compositor_name, wl.Compositor, 1);
 }
 
-fn surfaceIndex(peer: *const server.Peer, id: protocol.ObjectId) !usize {
-    for (peer.surfaces, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
+fn surfaceIndex(fixture: *const Fixture, id: protocol.ObjectId) !usize {
+    for (fixture.surfaces, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
     return error.MissingSurface;
 }
 
@@ -778,13 +799,15 @@ const Releases = struct {
 
 test "actual attach is pending until commit, replacement and detach release only committed buffers" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
-    const compositor = try compositorBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
+    const compositor = try compositorBind(peer, conn);
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
@@ -799,55 +822,55 @@ test "actual attach is pending until commit, replacement and detach release only
     var br: Releases = .{ .buffer = b };
     try conn.setListener(a, &ar, Releases.event);
     try conn.setListener(b, &br, Releases.event);
-    try pump(&peer, conn);
-    const ai = try bufferIndex(&peer, a.id);
-    const bi = try bufferIndex(&peer, b.id);
-    const si = try surfaceIndex(&peer, surface.id);
-    const ti = try surfaceIndex(&peer, sibling.id);
-    try expect(peer.surfaces[si].?.pending == .unchanged and peer.surfaces[si].?.committed == null);
+    try pump(peer, conn);
+    const ai = try bufferIndex(&fixture, a.id);
+    const bi = try bufferIndex(&fixture, b.id);
+    const si = try surfaceIndex(&fixture, surface.id);
+    const ti = try surfaceIndex(&fixture, sibling.id);
+    try expect(fixture.surfaces[si].?.pending == .unchanged and fixture.surfaces[si].?.committed == null);
 
     try surface.attach(s, a, -2, 4);
-    try pump(&peer, conn);
-    try equal(ai, peer.surfaces[si].?.pending.attach.buffer);
-    try expect(peer.surfaces[si].?.committed == null);
-    try equal(@as(usize, 1), peer.buffers[ai].?.pending_refs);
+    try pump(peer, conn);
+    try equal(ai, fixture.surfaces[si].?.pending.attach.buffer);
+    try expect(fixture.surfaces[si].?.committed == null);
+    try equal(@as(usize, 1), fixture.buffers[ai].?.pending_refs);
     try equal(@as(usize, 0), ar.count);
 
     try surface.attach(s, b, 3, -5);
-    try pump(&peer, conn);
-    try equal(@as(usize, 0), peer.buffers[ai].?.pending_refs);
+    try pump(peer, conn);
+    try equal(@as(usize, 0), fixture.buffers[ai].?.pending_refs);
     try equal(@as(usize, 0), ar.count);
-    try equal(bi, peer.surfaces[si].?.pending.attach.buffer);
+    try equal(bi, fixture.surfaces[si].?.pending.attach.buffer);
     try surface.commit(s);
-    try pump(&peer, conn);
-    const committed = peer.surfaces[si].?.committed.?;
+    try pump(peer, conn);
+    const committed = fixture.surfaces[si].?.committed.?;
     try equal(bi, committed.buffer);
     try equal([2]i32{ 3, -5 }, .{ committed.x, committed.y });
-    try expect(peer.surfaces[si].?.pending == .unchanged);
-    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try expect(fixture.surfaces[si].?.pending == .unchanged);
+    try equal(@as(usize, 1), fixture.buffers[bi].?.committed_refs);
     try equal(@as(usize, 0), br.count);
     try surface.commit(s);
     try surface.attach(s, b, 0, 0);
     try surface.commit(s);
-    try pump(&peer, conn);
-    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try pump(peer, conn);
+    try equal(@as(usize, 1), fixture.buffers[bi].?.committed_refs);
     try equal(@as(usize, 0), br.count);
 
     try surface.attach(s, a, 0, 0);
-    try pump(&peer, conn);
-    try equal(bi, peer.surfaces[si].?.committed.?.buffer);
+    try pump(peer, conn);
+    try equal(bi, fixture.surfaces[si].?.committed.?.buffer);
     try equal(@as(usize, 0), br.count);
     try surface.commit(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
     try equal(@as(usize, 1), br.count);
-    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
+    try equal(ai, fixture.surfaces[si].?.committed.?.buffer);
     try surface.attach(s, null, 0, 0);
-    try pump(&peer, conn);
-    try expect(peer.surfaces[si].?.pending == .detach and peer.surfaces[si].?.committed != null);
+    try pump(peer, conn);
+    try expect(fixture.surfaces[si].?.pending == .detach and fixture.surfaces[si].?.committed != null);
     try equal(@as(usize, 0), ar.count);
     try surface.commit(s);
-    try pump(&peer, conn);
-    try expect(peer.surfaces[si].?.committed == null);
+    try pump(peer, conn);
+    try expect(fixture.surfaces[si].?.committed == null);
     try equal(@as(usize, 1), ar.count);
 
     // Conservative shared use: a second committed surface keeps storage
@@ -856,44 +879,46 @@ test "actual attach is pending until commit, replacement and detach release only
     try surface.commit(s);
     try sibling.attach(s, b, 0, 0);
     try sibling.commit(s);
-    try pump(&peer, conn);
-    try equal(@as(usize, 2), peer.buffers[bi].?.committed_refs);
+    try pump(peer, conn);
+    try equal(@as(usize, 2), fixture.buffers[bi].?.committed_refs);
     try surface.destroy(s);
-    try pump(&peer, conn);
-    try expect(peer.surfaces[si] == null);
-    try equal(@as(usize, 1), peer.buffers[bi].?.committed_refs);
+    try pump(peer, conn);
+    try expect(fixture.surfaces[si] == null);
+    try equal(@as(usize, 1), fixture.buffers[bi].?.committed_refs);
     try equal(@as(usize, 1), br.count);
     const fresh_surface = try compositor.createSurface(s);
     try equal(surface.id, fresh_surface.id);
     try expect(surface.stamp != fresh_surface.stamp);
-    try pump(&peer, conn);
-    const fresh_index = try surfaceIndex(&peer, fresh_surface.id);
-    try expect(peer.surfaces[fresh_index].?.committed == null and peer.surfaces[fresh_index].?.pending == .unchanged);
+    try pump(peer, conn);
+    const fresh_index = try surfaceIndex(&fixture, fresh_surface.id);
+    try expect(fixture.surfaces[fresh_index].?.committed == null and fixture.surfaces[fresh_index].?.pending == .unchanged);
     try fresh_surface.attach(s, a, 0, 0);
     try fresh_surface.destroy(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
     try equal(@as(usize, 1), ar.count);
     try equal(@as(usize, 1), br.count);
-    try equal(@as(usize, 0), peer.buffers[ai].?.pending_refs);
+    try equal(@as(usize, 0), fixture.buffers[ai].?.pending_refs);
     try sibling.destroy(s);
-    try pump(&peer, conn);
-    try expect(peer.surfaces[ti] == null);
+    try pump(peer, conn);
+    try expect(fixture.surfaces[ti] == null);
     try equal(@as(usize, 2), br.count);
     try a.destroy(s);
     try b.destroy(s);
     try pool.destroy(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
 }
 
 test "destroyed committed buffer retains exact backing through numeric ID reuse" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     var owner: ?*client.TestOwner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer if (owner) |value| value.deinit();
     const conn = owner.?.conn;
-    const shm = try shmBind(&peer, conn);
-    const compositor = try compositorBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
+    const compositor = try compositorBind(peer, conn);
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
@@ -909,41 +934,41 @@ test "destroyed committed buffer retains exact backing through numeric ID reuse"
     const surface = try compositor.createSurface(s);
     try surface.attach(s, old, 0, 0);
     try surface.commit(s);
-    try pump(&peer, conn);
-    const old_witness = try PoolWitness.get(&peer, old_pool.id);
-    const new_witness = try PoolWitness.get(&peer, next_pool.id);
-    const previous = try bufferIndex(&peer, old.id);
-    const si = try surfaceIndex(&peer, surface.id);
+    try pump(peer, conn);
+    const old_witness = try PoolWitness.get(&fixture, old_pool.id);
+    const new_witness = try PoolWitness.get(&fixture, next_pool.id);
+    const previous = try bufferIndex(&fixture, old.id);
+    const si = try surfaceIndex(&fixture, surface.id);
     try old_pool.destroy(s);
     try old.destroy(s);
-    try pump(&peer, conn);
-    try expect(peer.buffers[previous].?.id == null);
-    try equal(previous, peer.surfaces[si].?.committed.?.buffer);
+    try pump(peer, conn);
+    try expect(fixture.buffers[previous].?.id == null);
+    try equal(previous, fixture.surfaces[si].?.committed.?.buffer);
     try old_witness.live();
 
     const replacement = try next_pool.createBuffer(s, 0, 8, 8, 32, .xrgb8888);
     try equal(old.id, replacement.id);
     try expect(old.stamp != replacement.stamp);
     try surface.attach(s, replacement, 0, 0);
-    try pump(&peer, conn);
-    const replacement_index = try bufferIndex(&peer, replacement.id);
+    try pump(peer, conn);
+    const replacement_index = try bufferIndex(&fixture, replacement.id);
     try expect(replacement_index != previous);
-    try equal(previous, peer.surfaces[si].?.committed.?.buffer);
+    try equal(previous, fixture.surfaces[si].?.committed.?.buffer);
     try old_witness.live();
     try surface.commit(s);
     try conn.flush();
     try peer.turn();
-    try expect(peer.buffers[previous] == null);
+    try expect(fixture.buffers[previous] == null);
     try old_witness.retired();
-    try equal(replacement_index, peer.surfaces[si].?.committed.?.buffer);
+    try equal(replacement_index, fixture.surfaces[si].?.committed.?.buffer);
     try new_witness.live();
 
     // A committed ref outlives both wire resource destructors and then
     // disconnect closes the final backing, without a late release to a dead ID.
     try replacement.destroy(s);
     try next_pool.destroy(s);
-    try pump(&peer, conn);
-    try expect(peer.buffers[replacement_index].?.id == null);
+    try pump(peer, conn);
+    try expect(fixture.buffers[replacement_index].?.id == null);
     try new_witness.live();
     owner.?.deinit();
     owner = null;
@@ -953,13 +978,15 @@ test "destroyed committed buffer retains exact backing through numeric ID reuse"
 
 test "destroyed pending buffer selects detach only at next commit" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const shm = try shmBind(&peer, conn);
-    const compositor = try compositorBind(&peer, conn);
+    const shm = try shmBind(peer, conn);
+    const compositor = try compositorBind(peer, conn);
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
@@ -979,48 +1006,50 @@ test "destroyed pending buffer selects detach only at next commit" {
     try surface.attach(s, a, 0, 0);
     try surface.commit(s);
     try surface.attach(s, b, 1, 1);
-    try pump(&peer, conn);
-    const si = try surfaceIndex(&peer, surface.id);
-    const ai = try bufferIndex(&peer, a.id);
-    const bi = try bufferIndex(&peer, b.id);
-    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
-    try equal(bi, peer.surfaces[si].?.pending.attach.buffer);
-    const pending_backing = try PoolWitness.get(&peer, other_pool.id);
+    try pump(peer, conn);
+    const si = try surfaceIndex(&fixture, surface.id);
+    const ai = try bufferIndex(&fixture, a.id);
+    const bi = try bufferIndex(&fixture, b.id);
+    try equal(ai, fixture.surfaces[si].?.committed.?.buffer);
+    try equal(bi, fixture.surfaces[si].?.pending.attach.buffer);
+    const pending_backing = try PoolWitness.get(&fixture, other_pool.id);
     try other_pool.destroy(s);
     try b.destroy(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
     try pending_backing.retired();
-    try expect(peer.surfaces[si].?.pending == .detach);
-    try equal(ai, peer.surfaces[si].?.committed.?.buffer);
+    try expect(fixture.surfaces[si].?.pending == .detach);
+    try equal(ai, fixture.surfaces[si].?.committed.?.buffer);
     try equal(@as(usize, 0), ar.count);
     try surface.commit(s);
-    try pump(&peer, conn);
-    try expect(peer.surfaces[si].?.committed == null);
+    try pump(peer, conn);
+    try expect(fixture.surfaces[si].?.committed == null);
     try equal(@as(usize, 1), ar.count);
     try surface.destroy(s);
     try a.destroy(s);
     try pool.destroy(s);
-    try pump(&peer, conn);
+    try pump(peer, conn);
 }
 
 test "private surface limit refuses before creating excess resource" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const compositor = try compositorBind(&peer, conn);
+    const compositor = try compositorBind(peer, conn);
     const s = conn.requests();
-    var surfaces: [server.surface_limit]wl.Surface = undefined;
+    var surfaces: [Fixture.surface_limit]wl.Surface = undefined;
     for (&surfaces) |*surface| surface.* = try compositor.createSurface(s);
-    try pump(&peer, conn);
-    for (surfaces) |surface| _ = try surfaceIndex(&peer, surface.id);
+    try pump(peer, conn);
+    for (surfaces) |surface| _ = try surfaceIndex(&fixture, surface.id);
     const excess = try compositor.createSurface(s);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
-    try testing.expectError(error.MissingSurface, surfaceIndex(&peer, excess.id));
+    try testing.expectError(error.MissingSurface, surfaceIndex(&fixture, excess.id));
     try peer.turn();
     _ = try conn.readSome();
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
@@ -1029,12 +1058,14 @@ test "private surface limit refuses before creating excess resource" {
 
 test "private surface does not fabricate frame callback delivery" {
     var fds = try pair();
-    var peer = try server.Peer.adoptShmPools(&fds[1]);
-    defer peer.close();
+    var fixture: Fixture = .{};
+    try fixture.open(&fds[1]);
+    defer fixture.close();
+    const peer = &fixture.peer;
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
     defer owner.deinit();
     const conn = owner.conn;
-    const compositor = try compositorBind(&peer, conn);
+    const compositor = try compositorBind(peer, conn);
     const surface = try compositor.createSurface(conn.requests());
     var trace: Trace = .{};
     const callback = try surface.frame(conn.requests());

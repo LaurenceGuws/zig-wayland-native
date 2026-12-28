@@ -15,8 +15,6 @@ pub const Listener = @import("listener.zig").Listener;
 pub const object_limit = 256;
 pub const server_object_limit = 64;
 const global_name = 1;
-const shm_name = 2;
-const compositor_name = 3;
 /// An admitted resource's actual protocol and negotiated version. A stamp
 /// distinguishes occurrences of the same wire ID within one live peer.
 pub const Resource = struct {
@@ -41,63 +39,6 @@ const Global = struct {
 };
 const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 
-/// Private SHM backing admission, not a renderer. Slots retain independent
-/// wire-pool and buffer references until their final owning resource retires.
-pub const pool_limit = 8;
-pub const pool_max_bytes = 16 * 1024 * 1024;
-pub const buffer_limit = 64;
-const Pool = struct {
-    id: ?Id,
-    buffer_refs: usize = 0,
-    fd: Fd,
-    memory: []align(std.heap.page_size_min) u8,
-
-    fn map(fd: Fd, size: usize) ![]align(std.heap.page_size_min) u8 {
-        var stat: linux.Statx = undefined;
-        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &stat)) != .SUCCESS or
-            !stat.mask.TYPE or !stat.mask.SIZE or stat.mode & linux.S.IFMT != linux.S.IFREG or stat.size < size)
-            return error.InvalidBacking;
-        const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-        if (linux.errno(mapped) != .SUCCESS) return error.InvalidBacking;
-        // No mapped byte is read or written by this private pool owner.
-        return @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
-    }
-
-    fn close(pool: *const Pool) void {
-        _ = linux.munmap(pool.memory.ptr, pool.memory.len);
-        _ = linux.close(pool.fd);
-    }
-};
-
-const Buffer = struct {
-    id: ?Id,
-    pending_refs: usize = 0,
-    committed_refs: usize = 0,
-    backing: usize,
-    offset: usize,
-    width: usize,
-    height: usize,
-    stride: usize,
-    format: wl.Shm.Format,
-};
-
-pub const surface_limit = 32;
-const Attachment = struct {
-    buffer: usize,
-    x: i32,
-    y: i32,
-};
-const Pending = union(enum) {
-    unchanged,
-    detach,
-    attach: Attachment,
-};
-const Surface = struct {
-    id: Id,
-    pending: Pending = .unchanged,
-    committed: ?Attachment = null,
-};
-
 /// One exclusively transferred peer. The owner must keep this value stable and
 /// close it exactly once. No other thread or descriptor alias may access it.
 pub const Peer = struct {
@@ -117,9 +58,6 @@ pub const Peer = struct {
     allow_request_fds: bool = false,
     active_fd_count: usize = 0,
     active_destructor: ?protocol.Handle = null,
-    pools: [pool_limit]?Pool = @splat(null),
-    buffers: [buffer_limit]?Buffer = @splat(null),
-    surfaces: [surface_limit]?Surface = @splat(null),
     outgoing: [wire.max_message_size * 2]u8 = undefined,
     outgoing_len: usize = 0,
     outgoing_head: usize = 0,
@@ -135,16 +73,6 @@ pub const Peer = struct {
         try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
         try peer.registerGlobal(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest });
         source.* = -1;
-        return peer;
-    }
-
-    /// Explicit private SHM lifetime experiment: wl_shm is otherwise absent.
-    pub fn adoptShmPools(source: *Fd) !Peer {
-        var peer = try adopt(source);
-        errdefer peer.close();
-        peer.allow_request_fds = true;
-        try peer.registerGlobal(shm_name, wl.Shm, 1, null, .{ .request = shmRequest, .bound = shmBound });
-        try peer.registerGlobal(compositor_name, wl.Compositor, 1, null, .{ .request = compositorRequest });
         return peer;
     }
 
@@ -175,7 +103,6 @@ pub const Peer = struct {
         }
         peer.discardFds();
         for (peer.outgoing_fds[0..peer.outgoing_fd_count]) |fd| _ = linux.close(fd);
-        for (peer.pools) |pool| if (pool) |value| value.close();
         if (peer.fd >= 0) _ = linux.close(peer.fd);
         peer.* = .{};
     }
@@ -346,6 +273,21 @@ pub const Peer = struct {
         };
     }
 
+    /// Validate a client-created ID before a protocol owner acquires backing
+    /// storage. Admission must still succeed before publishing role state.
+    pub fn checkNewId(peer: *Peer, id: Id) !bool {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        if (!peer.dispatching) return error.NoRequest;
+        return peer.validateNew(id);
+    }
+
+    /// Queue a fatal error for the exact resource occurrence.
+    pub fn postError(peer: *Peer, id: Id, stamp: u64, code: u32, message: [:0]const u8) !void {
+        const live = peer.resource(id) orelse return error.InvalidResource;
+        if (peer.terminal or live.stamp != stamp) return error.InvalidResource;
+        try peer.refuse(id, code, message);
+    }
+
     fn validateNew(peer: *Peer, id: Id) !bool {
         const index = @backingInt(id);
         if (index <= 1 or id.isServer() or (index < object_limit and peer.resources[index] != .vacant)) {
@@ -483,9 +425,6 @@ pub const Peer = struct {
         const peer: *Peer = @ptrCast(@alignCast(context));
         if (std.mem.indexOfScalar(Fd, peer.incoming_fds[0..peer.incoming_fd_count], fd) != null or
             std.mem.indexOfScalar(Fd, peer.outgoing_fds[0..peer.outgoing_fd_count], fd) != null) return true;
-        for (peer.pools) |pool| if (pool) |owned| {
-            if (owned.fd == fd) return true;
-        };
         return false;
     }
 
@@ -606,191 +545,6 @@ pub const Peer = struct {
         try peer.retire(id);
     }
 
-    fn findPool(peer: *const Peer, id: Id) ?usize {
-        for (peer.pools, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
-        return null;
-    }
-
-    fn findBuffer(peer: *const Peer, id: Id) ?usize {
-        for (peer.buffers, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
-        return null;
-    }
-
-    fn releaseBacking(peer: *Peer, index: usize) void {
-        const slot = &peer.pools[index];
-        const pool = &slot.*.?;
-        if (pool.id == null and pool.buffer_refs == 0) {
-            pool.close();
-            slot.* = null;
-        }
-    }
-
-    fn destroyPool(peer: *Peer, id: Id) !void {
-        const index = peer.findPool(id).?;
-        peer.pools[index].?.id = null;
-        peer.releaseBacking(index);
-        try peer.retire(id);
-    }
-
-    fn releaseBuffer(peer: *Peer, index: usize) void {
-        const slot = &peer.buffers[index];
-        const buffer = &slot.*.?;
-        if (buffer.id != null or buffer.pending_refs != 0 or buffer.committed_refs != 0) return;
-        const backing = buffer.backing;
-        slot.* = null;
-        const pool = &peer.pools[backing].?;
-        std.debug.assert(pool.buffer_refs > 0);
-        pool.buffer_refs -= 1;
-        peer.releaseBacking(backing);
-    }
-
-    fn destroyBuffer(peer: *Peer, id: Id) !void {
-        const index = peer.findBuffer(id).?;
-        const buffer = &peer.buffers[index].?;
-        buffer.id = null;
-        // A destroyed pending buffer has unspecified protocol behavior.
-        // Choose detach at the next commit, without changing current content.
-        for (&peer.surfaces) |*slot| {
-            if (slot.*) |*surface| {
-                if (surface.pending == .attach and surface.pending.attach.buffer == index) {
-                    surface.pending = .detach;
-                    std.debug.assert(buffer.pending_refs > 0);
-                    buffer.pending_refs -= 1;
-                }
-            }
-        }
-        peer.releaseBuffer(index);
-        try peer.retire(id);
-    }
-
-    fn findSurface(peer: *const Peer, id: Id) ?usize {
-        for (peer.surfaces, 0..) |slot, index| if (slot != null and slot.?.id == id) return index;
-        return null;
-    }
-
-    fn createSurface(peer: *Peer, id: Id) !void {
-        const slot = for (&peer.surfaces) |*slot| {
-            if (slot.* == null) break slot;
-        } else return peer.refuse(.display, 2, "surface limit");
-        if (!try peer.validateNew(id)) return;
-        try peer.installResource(id, wl.Surface, 1, null, .{ .request = surfaceRequest });
-        slot.* = .{ .id = id };
-    }
-
-    fn dropPending(peer: *Peer, index: usize) void {
-        const buffer = &peer.buffers[index].?;
-        std.debug.assert(buffer.pending_refs > 0);
-        buffer.pending_refs -= 1;
-        peer.releaseBuffer(index);
-    }
-
-    fn dropCommitted(peer: *Peer, index: usize) !void {
-        const buffer = &peer.buffers[index].?;
-        std.debug.assert(buffer.committed_refs > 0);
-        buffer.committed_refs -= 1;
-        // There is no renderer. Release reports the final committed
-        // storage use ending, never a frame or presentation completion.
-        if (buffer.committed_refs == 0) {
-            if (buffer.id) |id| try peer.emit(id, &wl.Buffer.interface, 0, &.{});
-        }
-        peer.releaseBuffer(index);
-    }
-
-    fn attach(peer: *Peer, id: Id, buffer_id: Id, x: i32, y: i32) !void {
-        const surface = &peer.surfaces[peer.findSurface(id).?].?;
-        const pending: Pending = if (buffer_id == .null) .detach else blk: {
-            const index = peer.findBuffer(buffer_id) orelse return peer.refuse(.display, 0, "unknown buffer");
-            peer.buffers[index].?.pending_refs += 1;
-            break :blk .{ .attach = .{ .buffer = index, .x = x, .y = y } };
-        };
-        if (surface.pending == .attach) peer.dropPending(surface.pending.attach.buffer);
-        surface.pending = pending;
-    }
-
-    fn commitSurface(peer: *Peer, id: Id) !void {
-        const surface = &peer.surfaces[peer.findSurface(id).?].?;
-        if (surface.pending == .unchanged) return;
-        const old = surface.committed;
-        surface.committed = switch (surface.pending) {
-            .unchanged => unreachable,
-            .detach => null,
-            .attach => |attachment| blk: {
-                const buffer = &peer.buffers[attachment.buffer].?;
-                std.debug.assert(buffer.pending_refs > 0);
-                buffer.pending_refs -= 1;
-                buffer.committed_refs += 1;
-                break :blk attachment;
-            },
-        };
-        surface.pending = .unchanged;
-        // Acquire the next committed reference before ending the previous
-        // one, so recommit of the same buffer never emits an early release.
-        if (old) |attachment| try peer.dropCommitted(attachment.buffer);
-    }
-
-    fn destroySurface(peer: *Peer, id: Id) !void {
-        const slot = &peer.surfaces[peer.findSurface(id).?];
-        const surface = slot.*.?;
-        slot.* = null;
-        if (surface.pending == .attach) peer.dropPending(surface.pending.attach.buffer);
-        if (surface.committed) |attachment| try peer.dropCommitted(attachment.buffer);
-        try peer.retire(id);
-    }
-
-    fn createBuffer(peer: *Peer, id: Id, new_id: Id, offset: i32, width: i32, height: i32, stride: i32, pixel_format: wl.Shm.Format) !void {
-        if (pixel_format != .argb8888 and pixel_format != .xrgb8888)
-            return peer.refuse(id, 0, "unsupported SHM format");
-        if (offset < 0 or width <= 0 or height <= 0 or stride <= 0)
-            return peer.refuse(id, 1, "invalid SHM buffer geometry");
-        const w: usize = @intCast(width);
-        const h: usize = @intCast(height);
-        const row_stride: usize = @intCast(stride);
-        const start: usize = @intCast(offset);
-        const row = std.math.mul(usize, w, 4) catch return peer.refuse(id, 1, "invalid SHM row extent");
-        const extent = std.math.mul(usize, row_stride, h) catch return peer.refuse(id, 1, "invalid SHM buffer extent");
-        const end = std.math.add(usize, start, extent) catch return peer.refuse(id, 1, "invalid SHM buffer extent");
-        const backing = peer.findPool(id).?;
-        const pool = &peer.pools[backing].?;
-        if (row_stride < row or end > pool.memory.len)
-            return peer.refuse(id, 1, "SHM buffer exceeds backing");
-        const slot = for (&peer.buffers) |*slot| {
-            if (slot.* == null) break slot;
-        } else return peer.refuse(.display, 2, "buffer limit");
-        if (!try peer.validateNew(new_id)) return;
-        try peer.installResource(new_id, wl.Buffer, 1, null, .{ .request = bufferRequest });
-        slot.* = .{ .id = new_id, .backing = backing, .offset = start, .width = w, .height = h, .stride = row_stride, .format = pixel_format };
-        pool.buffer_refs += 1;
-    }
-
-    fn createPool(peer: *Peer, shm: Id, id: Id, fd: Fd, size: i32) !void {
-        if (size <= 0 or size > pool_max_bytes) return peer.refuse(shm, 1, "invalid pool size");
-        const slot = for (&peer.pools) |*slot| {
-            if (slot.* == null) break slot;
-        } else return peer.refuse(.display, 2, "pool limit");
-        if (!try peer.validateNew(id)) return;
-        // No resource or FD transfer before exact request admission checks.
-        const memory = Pool.map(fd, @intCast(size)) catch return peer.refuse(shm, 2, "invalid pool backing");
-        errdefer _ = linux.munmap(memory.ptr, memory.len);
-        try peer.installResource(id, wl.ShmPool, 1, null, .{ .request = poolRequest });
-        // The request owns the borrowed descriptor until mapping and
-        // resource admission succeed; transfer only the exact current FD.
-        slot.* = .{ .id = id, .fd = try peer.takeFd(fd), .memory = memory };
-    }
-
-    fn resizePool(peer: *Peer, id: Id, size: i32) !void {
-        const pool = &peer.pools[peer.findPool(id).?].?;
-        if (size <= 0 or size > pool_max_bytes or size <= pool.memory.len) return peer.refuse(id, 1, "invalid pool resize");
-        const memory = Pool.map(pool.fd, @intCast(size)) catch return peer.refuse(id, 1, "invalid pool backing size");
-        _ = linux.munmap(pool.memory.ptr, pool.memory.len);
-        pool.memory = memory;
-    }
-
-    /// Observation exposes only extent, no mapping or FD ownership.
-    pub fn poolSize(peer: *const Peer, id: Id) ?usize {
-        for (peer.pools) |slot| if (slot != null and slot.?.id == id) return slot.?.memory.len;
-        return null;
-    }
-
     fn retire(peer: *Peer, id: Id) !void {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
         if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
@@ -874,11 +628,6 @@ pub const Peer = struct {
         if (global.bound) |bound| try bound(peer, id, bind.id.version, global.context);
     }
 
-    fn shmBound(peer: *Peer, id: Id, _: u32) !void {
-        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.argb8888) }});
-        try peer.emit(id, &wl.Shm.interface, 0, &.{.{ .uint = @backingInt(wl.Shm.Format.xrgb8888) }});
-    }
-
     fn fixesRequest(peer: *Peer, object: Id, request: wl.Fixes.Request) !void {
         switch (request) {
             .destroy => try peer.retire(object),
@@ -888,39 +637,6 @@ pub const Peer = struct {
                 try peer.retire(destroy.registry);
             },
             else => unreachable,
-        }
-    }
-
-    fn shmRequest(peer: *Peer, object: Id, request: wl.Shm.Request) !void {
-        const pool = request.create_pool;
-        try peer.createPool(object, pool.id, pool.fd, pool.size);
-    }
-
-    fn poolRequest(peer: *Peer, object: Id, request: wl.ShmPool.Request) !void {
-        switch (request) {
-            .create_buffer => |buffer| try peer.createBuffer(object, buffer.id, buffer.offset, buffer.width, buffer.height, buffer.stride, buffer.format),
-            .destroy => try peer.destroyPool(object),
-            .resize => |resize| try peer.resizePool(object, resize.size),
-        }
-    }
-
-    fn bufferRequest(peer: *Peer, object: Id, _: wl.Buffer.Request) !void {
-        try peer.destroyBuffer(object);
-    }
-
-    fn compositorRequest(peer: *Peer, _: Id, request: wl.Compositor.Request) !void {
-        switch (request) {
-            .create_surface => |surface| try peer.createSurface(surface.id),
-            else => return peer.refuse(.display, 1, "region unsupported"),
-        }
-    }
-
-    fn surfaceRequest(peer: *Peer, object: Id, request: wl.Surface.Request) !void {
-        switch (request) {
-            .destroy => try peer.destroySurface(object),
-            .attach => |attachment| try peer.attach(object, attachment.buffer, attachment.x, attachment.y),
-            .commit => try peer.commitSurface(object),
-            else => return peer.refuse(.display, 1, "surface request unsupported"),
         }
     }
 };

@@ -93,16 +93,15 @@ send operation: a positive send retires the descriptor prefix, an interrupted
 or blocked send transfers nothing. Dynamic global removal remains to be
 implemented. Native XDG ping/pong and an
 independent libwayland-client compositor/region actor exercise the same
-registration and dispatch path outside the built-in private fixture roles.
+registration and dispatch path as the caller-owned private fixtures.
 
-Supported in this prototype: display sync and registry creation, discovery
+The transport itself implements only display sync and registry creation, discovery
 and version-1 binding of `wl_fixes`, its destroy and destroy_registry requests,
 ordered callback completion and delete_id, protocol refusal and disconnect.
 Both the native typed client and independent system libwayland-client
 exercise ordered registry retirement and actual ID reuse.
 
-The explicit private SHM qualification entry `Peer.adoptShmPools` also
-advertises `wl_shm` version 1 with exactly ARGB8888 and XRGB8888 formats.
+The caller-owned test fixture in `tests/server_fixture.zig` registers `wl_shm` version 1 with exactly ARGB8888 and XRGB8888 formats.
 It takes ownership of SCM_RIGHTS descriptors in request order (independent
 of recvmsg boundaries), validates regular read/write-mappable backing and
 extent, and supports `wl_shm_pool` creation, growth, buffer creation and
@@ -115,7 +114,8 @@ changing earlier buffer offsets; this role never accesses mapped bytes.
 The final pool/buffer reference retires the actual map and descriptor, as
 does terminal protocol refusal or disconnect.
 
-Per peer: at most 28 queued descriptors, eight retained backing slots (even
+The transport permits at most 28 queued descriptors; the SHM fixture uses
+eight retained backing slots (even
 after the pool resource is destroyed), 16 MiB per backing and 64 buffers.
 Malformed requests, truncation and surplus descriptors on refusal/disconnect
 are cleaned up. The default peer rejects descriptors unless explicitly
@@ -126,7 +126,7 @@ Actual native and system clients exercise keyboard keymap descriptor events;
 a saturated private Unix socket proves a blocked send retains ownership
 until disconnect. No additional SHM pixel formats are provided.
 
-The same private entry advertises `wl_compositor` version 1 for
+The same private fixture advertises `wl_compositor` version 1 for
 `wl_surface` creation, attach, commit and destruction only. At most 32 live
 surfaces hold distinct pending and committed references to exact buffer
 records; an absent attach on commit retains committed content, a null attach
@@ -142,15 +142,15 @@ not signal release. Peer disconnect retires all remaining storage.
 
 Region, damage, frame and region-state requests are refused in this private
 surface subset. No renderer, rendering release or presentation simulation,
-input, seat or Wattle dependency is provided by the built-in private role.
+input, seat or Wattle dependency is provided by the private fixture.
 The turn is nonblocking. Listener and peer expose level-triggered
 `pollInterest`; when the previous output batch drains, the peer dispatches
 its buffered request suffix before waiting for further ingress. Actual
 pathname clients prove multiple peer progress while a different peer's
 write is blocked. The caller supplies its own reactor; production resource
 limits, dynamic globals and the full compositor integration remain work to
-do. The built-in surface/SHM role is a private local qualification, not a
-compositor implementation.
+do. SHM and surface policy live only in the caller-owned test fixture, not the
+server module or a compositor implementation.
 
 ```console
 zig build test-server
