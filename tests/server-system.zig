@@ -79,9 +79,10 @@ fn drive(peer: *server.Peer, display: *c.struct_wl_display, trace: *Trace, seria
 }
 
 test "system client binds registry retires it and reuses actual ID" {
+    var sequence: server.ResourceSequence = .{};
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;
     defer c.wl_display_disconnect(display);
@@ -443,6 +444,7 @@ test "system client observes pending replacement, commit, detach and final surfa
 }
 
 test "independent system client exercises caller-owned compositor and region handlers" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         regions: usize = 0,
         additions: usize = 0,
@@ -480,7 +482,7 @@ test "independent system client exercises caller-owned compositor and region han
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var external: External = .{};
     try peer.registerGlobal(9, wl.Compositor, 1, &external, .{ .request = External.compositor });
@@ -509,6 +511,7 @@ test "independent system client exercises caller-owned compositor and region han
 }
 
 test "independent system keyboard receives a real server-owned descriptor" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         fd: i32,
         keymaps: usize = 0,
@@ -554,7 +557,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     const fd = try makeBacking(4096);
     defer _ = linux.close(fd);
@@ -585,6 +588,7 @@ test "independent system keyboard receives a real server-owned descriptor" {
 }
 
 test "independent system data device receives and reuses an introduced server ID" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         device: ?Handle = null,
         offer: ?*c.struct_wl_data_offer = null,
@@ -646,7 +650,7 @@ test "independent system data device receives and reuses an introduced server ID
 
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var external: External = .{};
     try peer.registerGlobal(21, wl.Seat, 7, &external, .{ .request = External.seat });
@@ -692,6 +696,7 @@ test "independent system data device receives and reuses an introduced server ID
 }
 
 test "independent registries see dynamic global withdrawal and racing bind" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         bound_withdrawn: usize = 0,
         releases: usize = 0,
@@ -711,7 +716,7 @@ test "independent registries see dynamic global withdrawal and racing bind" {
     };
     var fds: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var external: External = .{};
     const display = c.wl_display_connect_to_fd(fds[0]) orelse return error.Display;

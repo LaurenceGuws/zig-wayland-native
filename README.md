@@ -70,11 +70,14 @@ exe.root_module.addImport("wayland-server", server);
 Core resources and extension resources share interface identity; no second set
 of generated bindings is embedded in the server.
 It takes exclusive ownership of a connected Unix stream explicitly supplied
-by its caller (`server.Peer.adopt(source, allocator, limits)`). `server.Listener.open` binds an explicitly
+by its caller (`server.Peer.adopt(source, allocator, &resource_sequence, limits)`). `server.Listener.open` binds an explicitly
 named local Unix path in the caller's trusted runtime directory; it refuses
 an existing path, accepts one nonblocking CLOEXEC descriptor at a time, and
 removes only its unchanged bound socket inode. The caller owns readiness and
-every peer's stable slot, not a hidden thread or reactor. Kernel Unix peer credentials are exposed for caller-owned admission policy. Keep the peer at
+every peer's stable slot, not a hidden thread or reactor. All peers of one
+display borrow a single caller-owned `ResourceSequence`, so matching wire
+IDs and interfaces in different clients cannot accidentally share an
+occurrence identity. Kernel Unix peer credentials are exposed for caller-owned admission policy. Keep the peer at
 that address, do not copy it or retain descriptor aliases, and close it when
 finished. Each peer has explicit, allocator-backed client ID, server ID and
 global limits (qualification defaults: 255 addressable client IDs, 64 server
@@ -83,7 +86,7 @@ to their limits; a real 300-resource client and allocation-refusal witnesses
 exercise the ownership. Each peer has one 4 KiB incoming buffer and an allocator-backed outgoing queue with an
 explicit byte limit (8 KiB by default). The server reuses the protocol codec and generated interface
 metadata, not the client's connection or object lifecycle. Each admitted
-resource records its actual interface, negotiated version and per-peer
+resource records its actual interface, negotiated version and display-wide
 occurrence stamp; a retiring ID is unavailable until its ordered delete_id
 has been sent. All supported requests use the generated typed decoder.
 
@@ -97,7 +100,9 @@ A context is a caller-owned stable pointer borrowed for the peer lifetime,
 absent for handlers that do not need one. Child resources use
 `admitResource` with the named `.request` and optional `.destroy` callbacks.
 Cleanup receives the exact retired occurrence and reason after it has become
-unavailable, once on explicit retirement or disconnect. A close requested
+unavailable, once on explicit retirement or disconnect. Resolve incoming raw
+IDs with `peer.resolve(id, Type)` before using typed objects; retained objects
+keep their exact stamp. A close requested
 inside a handler is deferred until its borrowed message is returned.
 Checked events and
 explicit retirement use `sendEvent` and `retireResource` with the exact occurrence

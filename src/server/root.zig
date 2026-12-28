@@ -20,8 +20,20 @@ pub const Limits = struct {
     outgoing_bytes: usize = wire.max_message_size * 2,
 };
 const global_name = 1;
+
+/// One sequence owned by the display, shared by its admitted peers. A
+/// retained occurrence cannot accidentally address a peer with the same ID.
+pub const ResourceSequence = struct {
+    last: u64 = 0,
+
+    fn next(sequence: *ResourceSequence) !u64 {
+        sequence.last = std.math.add(u64, sequence.last, 1) catch return error.ResourceIdentityExhausted;
+        return sequence.last;
+    }
+};
+
 /// An admitted resource's actual protocol and negotiated version. A stamp
-/// distinguishes occurrences of the same wire ID within one live peer.
+/// distinguishes occurrences across the display's full peer inventory.
 pub const Resource = struct {
     interface: *const protocol.Interface,
     version: u32,
@@ -52,7 +64,7 @@ pub const Peer = struct {
     limits: Limits = .{},
     client_resources: std.ArrayList(Slot) = .empty,
     server_resources: std.ArrayList(Slot) = .empty,
-    resource_stamp: u64 = 0,
+    resource_sequence: ?*ResourceSequence = null,
     globals: std.ArrayList(Global) = .empty,
     highest_global_name: u32 = 0,
     registry_started: bool = false,
@@ -73,13 +85,14 @@ pub const Peer = struct {
     serial: u32 = 0,
     terminal: bool = false,
 
-    /// Validate and consume a caller-owned connected Unix stream.
-    pub fn adopt(source: *Fd, allocator: std.mem.Allocator, limits: Limits) !Peer {
+    /// Validate and consume a caller-owned connected Unix stream. Every peer
+    /// of one display borrows the same stable resource sequence until close.
+    pub fn adopt(source: *Fd, allocator: std.mem.Allocator, sequence: *ResourceSequence, limits: Limits) !Peer {
         if (limits.client_objects < 2 or limits.client_objects > Id.server_start or
             limits.server_objects > @as(usize, std.math.maxInt(u32) - Id.server_start) + 1 or limits.globals == 0 or limits.outgoing_bytes < wire.max_message_size)
             return error.InvalidLimits;
         try socket.validate(source.*);
-        var peer: Peer = .{ .fd = source.*, .allocator = allocator, .limits = limits };
+        var peer: Peer = .{ .fd = source.*, .allocator = allocator, .resource_sequence = sequence, .limits = limits };
         errdefer peer.freeStorage();
         try peer.installResource(.display, wl.Display, 1, null, .{ .request = displayRequest });
         try peer.registerGlobal(global_name, wl.Fixes, 1, null, .{ .request = fixesRequest });
@@ -297,6 +310,14 @@ pub const Peer = struct {
         return live.resource;
     }
 
+    /// Admit an incoming raw object ID as its actual typed live occurrence.
+    /// Retained typed handles must keep their stamp, not resolve the ID again.
+    pub fn resolve(peer: *const Peer, id: Id, comptime T: type) ?T {
+        const live = peer.resource(id) orelse return null;
+        if (!protocol.request.interfaceMatches(live.interface, &T.interface)) return null;
+        return .{ .id = id, .stamp = live.stamp };
+    }
+
     fn resourceSlot(peer: *const Peer, id: Id) ?*Slot {
         const raw = @backingInt(id);
         const slots, const index = if (id.isServer()) .{ peer.server_resources.items, raw - Id.server_start } else .{ peer.client_resources.items, raw };
@@ -375,9 +396,9 @@ pub const Peer = struct {
 
     fn newLive(peer: *Peer, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !Live {
         std.debug.assert(version > 0 and version <= iface.version);
-        peer.resource_stamp = std.math.add(u64, peer.resource_stamp, 1) catch return error.ResourceIdentityExhausted;
+        const stamp = try peer.resource_sequence.?.next();
         return .{
-            .resource = .{ .interface = iface, .version = version, .stamp = peer.resource_stamp },
+            .resource = .{ .interface = iface, .version = version, .stamp = stamp },
             .handler = handler,
             .context = context,
             .destroy = destroy,

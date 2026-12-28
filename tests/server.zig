@@ -59,8 +59,9 @@ fn pump(peer: *server.Peer, conn: *Connection) !void {
 }
 
 test "actual typed client registry bind sync destruction and callback ID reuse" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     try equal(@as(i32, -1), fds[1]);
     const owner = try client.TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
@@ -117,11 +118,12 @@ test "actual typed client registry bind sync destruction and callback ID reuse" 
 }
 
 test "independent peers and explicit registry/global error" {
+    var sequence: server.ResourceSequence = .{};
     var a = try pair();
     var b = try pair();
-    var pa = try server.Peer.adopt(&a[1], std.testing.allocator, .{});
+    var pa = try server.Peer.adopt(&a[1], std.testing.allocator, &sequence, .{});
     defer pa.close();
-    var pb = try server.Peer.adopt(&b[1], std.testing.allocator, .{});
+    var pb = try server.Peer.adopt(&b[1], std.testing.allocator, &sequence, .{});
     defer pb.close();
     const ca = try client.TestOwner.fromFd(testing.allocator, testing.io, a[0]);
     defer ca.deinit();
@@ -135,6 +137,18 @@ test "independent peers and explicit registry/global error" {
     var trace: Trace = .{};
     try ca.conn.setListener(registry, &trace, Trace.registry);
     try pump(&pa, ca.conn);
+    const other_registry = try db.getRegistry(sb);
+    var other_trace: Trace = .{};
+    try cb.conn.setListener(other_registry, &other_trace, Trace.registry);
+    try pump(&pb, cb.conn);
+    const a_ref = pa.resolve(registry.id, wl.Registry).?;
+    const b_ref = pb.resolve(other_registry.id, wl.Registry).?;
+    try equal(a_ref.id, b_ref.id);
+    try expect(a_ref.stamp != b_ref.stamp);
+    try expect(pa.resolve(registry.id, wl.Callback) == null);
+    try testing.expectError(error.InvalidResource, a_ref.sendGlobalRemove(&pb, other_trace.name));
+    try pump(&pb, cb.conn);
+    try equal(@as(usize, 1), other_trace.globals);
     _ = try registry.bind(sa, trace.name + 1, wl.Fixes, 1);
     try ca.conn.flush();
     try pa.turn();
@@ -158,8 +172,9 @@ fn write(fd: i32, bytes: []const u8) !void {
 }
 
 test "fragmented ordinary sync and disconnect" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     defer if (fds[0] >= 0) {
         _ = linux.close(fds[0]);
@@ -184,8 +199,9 @@ test "fragmented ordinary sync and disconnect" {
 }
 
 test "ordinary invalid header size terminates only that peer" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     defer _ = linux.close(fds[0]);
     var message: [8]u8 = undefined;
@@ -212,8 +228,9 @@ fn sendRight(fd: i32, bytes: []const u8, right: i32) !void {
 }
 
 test "unsupported SCM_RIGHTS receipt closes exact transferred descriptor" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     defer _ = linux.close(fds[0]);
     var pipe: [2]i32 = undefined;
@@ -238,8 +255,9 @@ test "unsupported SCM_RIGHTS receipt closes exact transferred descriptor" {
 }
 
 test "duplicate live registry ID is refused before replacement" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     defer _ = linux.close(fds[0]);
     // Two ordinary registry requests for the same still-live object.
@@ -1082,6 +1100,7 @@ test "private surface does not fabricate frame callback delivery" {
 }
 
 test "caller-owned global dispatches typed requests at its negotiated version" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         name: u32 = 0,
         advertised: u32 = 0,
@@ -1108,8 +1127,9 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
         fn bound(peer: *server.Peer, id: protocol.ObjectId, version: u32, t: *@This()) !void {
             try testing.expectError(error.Reentrant, peer.turn());
             t.bound_version = version;
-            t.stamp = peer.resource(id).?.stamp;
-            try (xdg.WmBase{ .id = id, .stamp = t.stamp }).sendPing(peer, 19);
+            const object = peer.resolve(id, xdg.WmBase) orelse return error.InvalidResource;
+            t.stamp = object.stamp;
+            try object.sendPing(peer, 19);
         }
 
         fn request(peer: *server.Peer, id: protocol.ObjectId, t: *@This(), value: xdg.WmBase.Request) !void {
@@ -1137,7 +1157,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
     };
 
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var trace: External = .{};
     try testing.expectError(error.NoRequest, peer.admitResource(@fromBackingInt(5), xdg.WmBase, 1, &trace, .{ .request = External.request }));
@@ -1197,6 +1217,7 @@ test "caller-owned global dispatches typed requests at its negotiated version" {
 }
 
 test "caller-owned keyboard event transfers duplicate and move descriptors once" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         name: u32 = 0,
         keymaps: usize = 0,
@@ -1253,7 +1274,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
         }
     };
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var trace: External = .{};
     try peer.registerGlobal(11, wl.Seat, 7, &trace, .{ .request = External.seat, .bound = External.bound });
@@ -1315,6 +1336,7 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
 }
 
 test "caller-owned request handler can take only its current descriptor" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         name: u32 = 0,
         requests: usize = 0,
@@ -1365,7 +1387,7 @@ test "caller-owned request handler can take only its current descriptor" {
         }
     };
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     var trace: External = .{};
     try peer.permitRequestDescriptors();
@@ -1401,6 +1423,7 @@ test "caller-owned request handler can take only its current descriptor" {
 }
 
 test "server-created data offers publish densely and reuse only retired occurrences" {
+    var sequence: server.ResourceSequence = .{};
     const External = struct {
         seat_name: u32 = 0,
         manager_name: u32 = 0,
@@ -1476,7 +1499,7 @@ test "server-created data offers publish densely and reuse only retired occurren
         }
     };
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{ .outgoing_bytes = 16 * 1024 });
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{ .outgoing_bytes = 16 * 1024 });
     defer peer.close();
     var trace: External = .{};
     try peer.registerGlobal(21, wl.Seat, 7, &trace, .{ .request = External.seat });
@@ -1546,6 +1569,7 @@ test "server-created data offers publish densely and reuse only retired occurren
 }
 
 test "actual pathname listener drives buffered requests and an independent peer by readiness" {
+    var sequence: server.ResourceSequence = .{};
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/wayland-test", .{tmp.sub_path});
@@ -1561,7 +1585,7 @@ test "actual pathname listener drives buffered requests and an independent peer 
     const a_flags = linux.fcntl(a_fd, linux.F.GETFD, 0);
     try equal(linux.E.SUCCESS, linux.errno(a_flags));
     try expect(a_flags & linux.FD_CLOEXEC != 0);
-    var peer_a = try server.Peer.adopt(&a_fd, std.testing.allocator, .{});
+    var peer_a = try server.Peer.adopt(&a_fd, std.testing.allocator, &sequence, .{});
     defer peer_a.close();
     const credentials = try peer_a.credentials();
     try equal(linux.getpid(), credentials.pid);
@@ -1570,7 +1594,7 @@ test "actual pathname listener drives buffered requests and an independent peer 
     const b = try client.TestOwner.connectToPath(testing.allocator, testing.io, path);
     defer b.deinit();
     var b_fd = (try listener.accept()) orelse return error.NoPeer;
-    var peer_b = try server.Peer.adopt(&b_fd, std.testing.allocator, .{});
+    var peer_b = try server.Peer.adopt(&b_fd, std.testing.allocator, &sequence, .{});
     defer peer_b.close();
     try equal(@as(?i32, null), try listener.accept());
 
@@ -1657,8 +1681,9 @@ test "local listener never removes a replaced pathname" {
 }
 
 test "real client grows admitted resources past the prototype bound without eager allocation" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
-    var peer = try server.Peer.adopt(&fds[1], testing.allocator, .{ .client_objects = 1024, .server_objects = 128, .globals = 64 });
+    var peer = try server.Peer.adopt(&fds[1], testing.allocator, &sequence, .{ .client_objects = 1024, .server_objects = 128, .globals = 64 });
     defer peer.close();
     try expect(peer.client_resources.capacity < 32);
     try equal(@as(usize, 0), peer.server_resources.capacity);
@@ -1690,20 +1715,21 @@ test "real client grows admitted resources past the prototype bound without eage
 }
 
 test "explicit admission bound and allocator failure preserve exact descriptor ownership" {
+    var sequence: server.ResourceSequence = .{};
     var fds = try pair();
     defer _ = linux.close(fds[0]);
     defer if (fds[1] >= 0) {
         _ = linux.close(fds[1]);
     };
     const original = fds[1];
-    try testing.expectError(error.InvalidLimits, server.Peer.adopt(&fds[1], testing.allocator, .{ .client_objects = 1 }));
+    try testing.expectError(error.InvalidLimits, server.Peer.adopt(&fds[1], testing.allocator, &sequence, .{ .client_objects = 1 }));
     try equal(original, fds[1]);
     var failed = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, server.Peer.adopt(&fds[1], failed.allocator(), .{}));
+    try testing.expectError(error.OutOfMemory, server.Peer.adopt(&fds[1], failed.allocator(), &sequence, .{}));
     try equal(original, fds[1]);
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
-    var peer = try server.Peer.adopt(&fds[1], failing.allocator(), .{ .client_objects = 128 });
+    var peer = try server.Peer.adopt(&fds[1], failing.allocator(), &sequence, .{ .client_objects = 128 });
     defer peer.close();
     try equal(@as(i32, -1), fds[1]);
     // An in-range request needing growth encounters a real allocator refusal.
@@ -1718,7 +1744,7 @@ test "explicit admission bound and allocator failure preserve exact descriptor o
 
     var bounded_fds = try pair();
     defer _ = linux.close(bounded_fds[0]);
-    var bounded_peer = try server.Peer.adopt(&bounded_fds[1], testing.allocator, .{ .client_objects = 32 });
+    var bounded_peer = try server.Peer.adopt(&bounded_fds[1], testing.allocator, &sequence, .{ .client_objects = 32 });
     defer bounded_peer.close();
     const before = bounded_peer.client_resources.capacity;
     protocol.wire.encode(&request, .display, 1, &.{.{ .new_id = @fromBackingInt(32) }});

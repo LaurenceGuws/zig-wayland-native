@@ -46,9 +46,10 @@ fn pump(peer: *server.Peer, conn: *client.Connection) !void {
 }
 
 test "consumer bindings identify actual core and extension resources on one peer" {
+    var sequence: server.ResourceSequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
-    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, .{});
+    var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     try std.testing.expect(peer.resource(.display).?.interface == &wl.Display.interface);
     var trace: Trace = .{};
