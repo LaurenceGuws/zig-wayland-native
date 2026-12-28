@@ -133,6 +133,13 @@ pub const Peer = struct {
         }
     }
 
+    /// The caller owns authorization policy; only kernel-authenticated Unix
+    /// credentials are exposed here.
+    pub fn credentials(peer: *const Peer) !socket.Credentials {
+        if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
+        return socket.peerCredentials(peer.fd);
+    }
+
     pub fn writable(peer: *const Peer) bool {
         return peer.outgoing_head < peer.outgoing.items.len;
     }

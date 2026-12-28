@@ -1562,6 +1562,10 @@ test "actual pathname listener drives buffered requests and an independent peer 
     try expect(a_flags & linux.FD_CLOEXEC != 0);
     var peer_a = try server.Peer.adopt(&a_fd, std.testing.allocator, .{});
     defer peer_a.close();
+    const credentials = try peer_a.credentials();
+    try equal(linux.getpid(), credentials.pid);
+    try equal(linux.geteuid(), credentials.uid);
+    try equal(linux.getegid(), credentials.gid);
     const b = try client.TestOwner.connectToPath(testing.allocator, testing.io, path);
     defer b.deinit();
     var b_fd = (try listener.accept()) orelse return error.NoPeer;

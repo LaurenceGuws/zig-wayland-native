@@ -55,6 +55,25 @@ pub fn validate(fd: Fd) Error!void {
     }
 }
 
+pub const Credentials = extern struct {
+    pid: linux.pid_t,
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+};
+
+/// Kernel credentials of the connected Unix peer; never supplied by wire
+/// messages or pathname conventions.
+pub fn peerCredentials(fd: Fd) Error!Credentials {
+    var value: Credentials = undefined;
+    var len: linux.socklen_t = @sizeOf(Credentials);
+    switch (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&value).ptr, &len))) {
+        .SUCCESS => if (len != @sizeOf(Credentials)) return error.InvalidSocket,
+        .BADF, .NOTSOCK => return error.InvalidSocket,
+        else => return error.Unexpected,
+    }
+    return value;
+}
+
 /// Linux socket occurrence, shared by dup aliases of one socket.
 pub fn cookie(fd: Fd) Error!u64 {
     var value: u64 = undefined;
