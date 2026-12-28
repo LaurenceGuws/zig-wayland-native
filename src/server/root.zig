@@ -43,30 +43,61 @@ const Handler = *const fn (*Peer, Id, u32, u16, []const u8, []const Fd, ?*anyopa
 const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
 pub const DestroyReason = enum { retired, disconnected };
 const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
-const Live = struct { resource: Resource, handler: Handler, context: ?*anyopaque, destroy: ?Destroy };
+/// The address of this explicit, caller-owned key identifies a typed
+/// implementation, even among multiple roles of the same wire interface.
+/// Keep the key at a stable address for every resource that borrows it.
+pub fn ContextKey(comptime T: type) type {
+    return struct {
+        marker: u8 = 0,
+        pub const Payload = T;
+    };
+}
+
+fn ContextPayload(comptime Key: type) type {
+    return @typeInfo(Key).pointer.child.Payload;
+}
+
+const Implementation = struct {
+    handler: Handler,
+    context: ?*anyopaque,
+    key: ?*anyopaque,
+    destroy: ?Destroy,
+
+    fn init(comptime T: type, context: anytype, comptime callbacks: anytype) Implementation {
+        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
+        return .{
+            .handler = Peer.requestHandler(T, @TypeOf(context), callbacks.request),
+            .context = Peer.contextPointer(context),
+            .key = if (@hasField(@TypeOf(callbacks), "key")) blk: {
+                if (@TypeOf(context) == @TypeOf(null)) @compileError("a context key needs a concrete context pointer");
+                const Context = @typeInfo(@TypeOf(context)).pointer.child;
+                const key: *ContextKey(Context) = callbacks.key;
+                break :blk @as(*anyopaque, @ptrCast(key));
+            } else null,
+            .destroy = Peer.destroyHandler(@TypeOf(context), destroy),
+        };
+    }
+};
+
+const Live = struct { resource: Resource, implementation: Implementation };
 /// A display-owned global declaration, reusable for every admitted peer
 /// that may see it. The caller chooses its monotonic name and owns context.
 pub const Global = struct {
     name: u32,
     interface: *const protocol.Interface,
     version: u32,
-    handler: Handler,
-    context: ?*anyopaque,
+    implementation: Implementation,
     bound: ?Bind,
-    destroy: ?Destroy,
 
     /// Describe one typed global without allocating storage or announcing it.
     pub fn init(name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) Global {
         const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
-        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
         return .{
             .name = name,
             .interface = &T.interface,
             .version = version,
-            .handler = Peer.requestHandler(T, @TypeOf(context), callbacks.request),
-            .context = Peer.contextPointer(context),
+            .implementation = Implementation.init(T, context, callbacks),
             .bound = Peer.bindHandler(@TypeOf(context), bound),
-            .destroy = Peer.destroyHandler(@TypeOf(context), destroy),
         };
     }
 };
@@ -151,7 +182,7 @@ pub const Peer = struct {
                 else => continue,
             };
             slot.* = .retiring;
-            if (live.destroy) |destroy| destroy(peer, @fromBackingInt(base + @as(u32, @intCast(index))), live.resource, live.context, .disconnected);
+            if (live.implementation.destroy) |destroy| destroy(peer, @fromBackingInt(base + @as(u32, @intCast(index))), live.resource, live.implementation.context, .disconnected);
         }
     }
 
@@ -336,6 +367,28 @@ pub const Peer = struct {
         return .{ .id = id, .stamp = live.stamp };
     }
 
+    /// Borrow the typed context of this exact implementation, not merely any
+    /// resource exposing the same wire interface. Absent or inert is null.
+    pub fn resourceContext(peer: *const Peer, receiver: protocol.Handle, comptime T: type, key: anytype) ?*ContextPayload(@TypeOf(key)) {
+        const Payload = ContextPayload(@TypeOf(key));
+        const typed_key: *ContextKey(Payload) = key;
+        const live = peer.liveResource(receiver.id) orelse return null;
+        if (live.resource.stamp != receiver.stamp or !protocol.request.interfaceMatches(live.resource.interface, &T.interface) or
+            live.implementation.key != @as(*anyopaque, @ptrCast(typed_key))) return null;
+        return @ptrCast(@alignCast(live.implementation.context orelse return null));
+    }
+
+    /// Replace the typed implementation of this exact still-live occurrence
+    /// without changing its wire ID, version or stamp. A bound factory may
+    /// supply per-binding state; a retired domain role may install an inert
+    /// handler. The caller owns the old borrowed context and its cleanup.
+    pub fn replaceImplementation(peer: *Peer, receiver: protocol.Handle, comptime T: type, context_value: anytype, comptime callbacks: anytype) !void {
+        const slot = peer.resourceSlot(receiver.id) orelse return error.InvalidResource;
+        if (slot.* != .live or slot.live.resource.stamp != receiver.stamp or
+            !protocol.request.interfaceMatches(slot.live.resource.interface, &T.interface)) return error.InvalidResource;
+        slot.live.implementation = Implementation.init(T, context_value, callbacks);
+    }
+
     fn resourceSlot(peer: *const Peer, id: Id) ?*Slot {
         const raw = @backingInt(id);
         const slots, const index = if (id.isServer()) .{ peer.server_resources.items, raw - Id.server_start } else .{ peer.client_resources.items, raw };
@@ -412,18 +465,16 @@ pub const Peer = struct {
         }.destroy;
     }
 
-    fn newLive(peer: *Peer, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !Live {
+    fn newLive(peer: *Peer, iface: *const protocol.Interface, version: u32, implementation: Implementation) !Live {
         std.debug.assert(version > 0 and version <= iface.version);
         const stamp = try peer.resource_sequence.?.next();
         return .{
             .resource = .{ .interface = iface, .version = version, .stamp = stamp },
-            .handler = handler,
-            .context = context,
-            .destroy = destroy,
+            .implementation = implementation,
         };
     }
 
-    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, handler: Handler, context: ?*anyopaque, destroy: ?Destroy) !void {
+    fn install(peer: *Peer, id: Id, iface: *const protocol.Interface, version: u32, implementation: Implementation) !void {
         std.debug.assert(!id.isServer());
         const index = @backingInt(id);
         if (index >= peer.client_resources.items.len) {
@@ -433,12 +484,11 @@ pub const Peer = struct {
         }
         const slot = &peer.client_resources.items[index];
         std.debug.assert(slot.* == .vacant);
-        slot.* = .{ .live = try peer.newLive(iface, version, handler, context, destroy) };
+        slot.* = .{ .live = try peer.newLive(iface, version, implementation) };
     }
 
     fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
-        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
-        try peer.install(id, &T.interface, version, requestHandler(T, @TypeOf(context), callbacks.request), contextPointer(context), destroyHandler(@TypeOf(context), destroy));
+        try peer.install(id, &T.interface, version, Implementation.init(T, context, callbacks));
     }
 
     /// Admit a client-created wire ID after the protocol role validates its
@@ -582,8 +632,7 @@ pub const Peer = struct {
             peer.server_resources.appendAssumeCapacity(.vacant);
             break :grow next;
         };
-        const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
-        const child = try peer.newLive(&T.interface, @min(live.version, T.interface.version), requestHandler(T, @TypeOf(context), callbacks.request), contextPointer(context), destroyHandler(@TypeOf(context), destroy));
+        const child = try peer.newLive(&T.interface, @min(live.version, T.interface.version), Implementation.init(T, context, callbacks));
         const handle: protocol.Handle = .{ .id = @fromBackingInt(Id.server_start + @as(u32, @intCast(index))), .stamp = child.resource.stamp };
         peer.server_resources.items[index] = .{ .reserved = child };
         errdefer peer.server_resources.items[index] = .vacant;
@@ -684,7 +733,7 @@ pub const Peer = struct {
         const live = peer.liveResource(id) orelse return error.InvalidResource;
         if (!id.isServer()) try peer.emit(.display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }});
         peer.resourceSlot(id).?.* = if (id.isServer() and !peer.writable()) .vacant else .retiring;
-        if (live.destroy) |destroy| destroy(peer, id, live.resource, live.context, .retired);
+        if (live.implementation.destroy) |destroy| destroy(peer, id, live.resource, live.implementation.context, .retired);
     }
 
     /// Consume one complete request at a time. Incomplete messages retain
@@ -717,7 +766,7 @@ pub const Peer = struct {
                     peer.active_fd_count = 0;
                     peer.active_destructor = null;
                 }
-                try live.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.context);
+                try live.implementation.handler(peer, h.object, admitted.version, h.opcode, payload, fds, live.implementation.context);
             }
             if (!peer.terminal) peer.finishRequestFds(fd_count);
             peer.incoming_len -= h.size;
@@ -761,8 +810,8 @@ pub const Peer = struct {
         if (bind.id.version == 0 or bind.id.version > global.version) return peer.refuse(object, 0, "unknown global or version");
         const id = bind.id.id;
         if (!try peer.validateNew(id)) return;
-        try peer.install(id, global.interface, bind.id.version, global.handler, global.context, global.destroy);
-        if (global.bound) |bound| try bound(peer, id, bind.id.version, global.context);
+        try peer.install(id, global.interface, bind.id.version, global.implementation);
+        if (global.bound) |bound| try bound(peer, id, bind.id.version, global.implementation.context);
     }
 
     fn fixesRequest(peer: *Peer, object: Id, request: wl.Fixes.Request) !void {

@@ -98,8 +98,14 @@ queue capacity reserved for the complete batch before publication. The actual
 interface, advertised version, typed request handler and optional bind/cleanup
 callbacks form the registration; a bind
 installs the negotiated resource before invoking the named `.bound` callback.
-A context is a caller-owned stable pointer borrowed for the peer lifetime,
-absent for handlers that do not need one. Child resources use
+A context is a caller-owned stable pointer, absent for handlers that do not
+need one. When a global allocates per-binding state, `replaceImplementation`
+installs its actual handler and context without replacing the resource ID,
+version or stamp. An optional explicit `ContextKey(T)` lets
+`resourceContext(handle, Type, key)` borrow the exact implementation's typed
+state rather than treating every resource with the same wire interface as
+the same role. An inert handler can replace retired domain state without
+prematurely deleting the client's wire object. Child resources use
 `admitResource` with the named `.request` and optional `.destroy` callbacks.
 Cleanup receives the exact retired occurrence and reason after it has become
 unavailable, once on explicit retirement or disconnect. Resolve incoming raw
