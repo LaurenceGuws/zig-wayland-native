@@ -114,6 +114,12 @@ out_marks_head: usize = 0,
 
 discarded_fds: std.ArrayList(Fd) = .empty,
 
+// Only selective client dispatch admits retained events. Copies and their
+// descriptors are bounded by the connection's existing incoming budgets.
+deferred: std.ArrayList(DeferredEvent) = .empty,
+deferred_bytes: usize = 0,
+deferred_fds: usize = 0,
+
 /// Where the arguments of the event most recently returned by `nextEvent`
 /// live.
 args: [wire.max_args]Arg = undefined,
@@ -150,10 +156,135 @@ pub const Message = struct {
         return interfaceMatches(msg.interface, expected);
     }
 
+    /// Compare occurrences, never a numeric id alone.
+    pub fn selected(msg: Message, handles: ?[]const Handle) bool {
+        const wanted = handles orelse return true;
+        for (wanted) |handle| if (msg.object == handle.id and msg.stamp == handle.stamp) return true;
+        return false;
+    }
+
     pub fn signature(msg: Message) Interface.Signature {
         return msg.interface.events[msg.opcode];
     }
 };
+
+/// A retained decoded event. It owns argument storage and received FDs
+/// until selected for delivery or cancelled by exact local retirement.
+pub const DeferredEvent = struct {
+    message: Message,
+    args: []Arg,
+    stamps: []u64,
+    storage: []u8,
+    charge: usize,
+    fds: usize,
+
+    pub fn deinit(retained: DeferredEvent, s: *Session, delivered: bool) void {
+        if (!delivered) if (s.fd_ops) |ops| {
+            for (retained.args) |arg| if (arg == .fd) ops.close(arg.fd);
+        };
+        s.gpa.free(retained.args);
+        s.gpa.free(retained.stamps);
+        s.gpa.free(retained.storage);
+    }
+};
+
+/// Retain an event before another decoding or read invalidates its borrow.
+/// On refusal, its descriptor ownership remains with the original caller.
+pub fn deferEvent(s: *Session, msg: Message) bounded.Error!void {
+    var storage_size: usize = 0;
+    var fds: usize = 0;
+    for (msg.args) |arg| switch (arg) {
+        .array => |bytes| storage_size += bytes.len,
+        .string => |str| if (str) |value| {
+            storage_size += value.len + 1;
+        },
+        .fd => fds += 1,
+        else => {},
+    };
+    const charge = @sizeOf(DeferredEvent) + msg.args.len * (@sizeOf(Arg) + @sizeOf(u64)) + storage_size;
+    if (charge > s.limits.incoming_bytes - s.deferred_bytes or
+        fds > s.limits.incoming_fds - s.deferred_fds) return error.CapacityExceeded;
+    try bounded.reserve(&s.deferred, s.gpa, 1, s.limits.incoming_bytes / @sizeOf(DeferredEvent));
+    const args = try s.gpa.dupe(Arg, msg.args);
+    errdefer s.gpa.free(args);
+    const stamps = try s.gpa.dupe(u64, msg.arg_stamps);
+    errdefer s.gpa.free(stamps);
+    const storage = try s.gpa.alloc(u8, storage_size);
+    var at: usize = 0;
+    for (args) |*arg| switch (arg.*) {
+        .array => |bytes| {
+            @memcpy(storage[at..][0..bytes.len], bytes);
+            arg.* = .{ .array = storage[at..][0..bytes.len] };
+            at += bytes.len;
+        },
+        .string => |str| if (str) |value| {
+            const end = at + value.len;
+            @memcpy(storage[at..end], value);
+            storage[end] = 0;
+            arg.* = .{ .string = storage[at..end :0] };
+            at = end + 1;
+        },
+        else => {},
+    };
+    var retained = msg;
+    retained.args = args;
+    retained.arg_stamps = stamps;
+    s.deferred.appendAssumeCapacity(.{ .message = retained, .args = args, .stamps = stamps, .storage = storage, .charge = charge, .fds = fds });
+    s.deferred_bytes += charge;
+    s.deferred_fds += fds;
+}
+
+fn removeDeferred(s: *Session, index: usize) DeferredEvent {
+    const retained = s.deferred.orderedRemove(index);
+    s.deferred_bytes -= retained.charge;
+    s.deferred_fds -= retained.fds;
+    return retained;
+}
+
+/// Pop the oldest retained event for an exact occurrence, or all in order
+/// when handles is null. The caller delivers or drops the returned ownership.
+pub fn takeDeferred(s: *Session, handles: ?[]const Handle) ?DeferredEvent {
+    for (s.deferred.items, 0..) |retained, i| {
+        if (retained.message.selected(handles)) return s.removeDeferred(i);
+    }
+    return null;
+}
+
+// A deferred server-created object's first events can precede the
+// application installing its listener when its introducing event is delivered.
+fn bindDeferred(s: *Session, handle: Handle, expected: *const Interface, data: ?*anyopaque, func: ?*const anyopaque) bool {
+    var bound = false;
+    for (s.deferred.items) |*retained| {
+        if (retained.message.object != handle.id or retained.message.stamp != handle.stamp or
+            retained.message.user_fn != null or !retained.message.matches(expected)) continue;
+        retained.message.user_data = data;
+        retained.message.user_fn = func;
+        bound = true;
+    }
+    return bound;
+}
+
+/// Local listener retirement must cancel already decoded callback contexts.
+/// A deferred independent server child cannot silently lose its owner; fail
+/// the connection rather than allow an unowned live object to escape.
+fn cancelDeferred(s: *Session, handle: Handle, expected: ?*const Interface) bool {
+    var cancelled = false;
+    var i: usize = 0;
+    while (i < s.deferred.items.len) {
+        const msg = s.deferred.items[i].message;
+        if (msg.object != handle.id or msg.stamp != handle.stamp or (if (expected) |iface| !msg.matches(iface) else false)) {
+            i += 1;
+            continue;
+        }
+        const retained = s.removeDeferred(i);
+        for (retained.args) |arg| if (arg == .new_id) {
+            s.failure = error.LateChildRetirement;
+        };
+        retained.deinit(s, false);
+        cancelled = true;
+    }
+    return cancelled;
+}
 
 /// What the compositor said when it sent `wl_display.error`.
 pub const ProtocolError = struct {
@@ -211,6 +342,8 @@ pub fn initWithLimits(gpa: Allocator, limits: Limits) InitError!Session {
 /// must close `unreadFds` and `discardedFds` first.
 pub fn deinit(s: *Session) void {
     const gpa = s.gpa;
+    for (s.deferred.items) |retained| retained.deinit(s, false);
+    s.deferred.deinit(gpa);
     s.objects.deinit(gpa);
     s.late_children.deinit(gpa);
     s.in.deinit(gpa);
@@ -341,8 +474,12 @@ pub fn retireWithLateChild(s: *Session, parent: Handle, comptime iface: *const I
 /// server's delete_id (which need not be preceded by done).
 pub fn retireCallback(s: *Session, object: Handle) error{InvalidObject}!void {
     if (s.failure != null) return error.InvalidObject;
-    _ = try s.lookup(object, &core.callback);
-    s.objects.destroy(object.id);
+    if (s.lookup(object, &core.callback)) |_| {
+        _ = s.cancelDeferred(object, &core.callback);
+        s.objects.destroy(object.id);
+    } else |_| {
+        if (!s.cancelDeferred(object, &core.callback)) return error.InvalidObject;
+    }
 }
 
 pub fn versionOf(s: *const Session, object: Handle) ?u32 {
@@ -357,7 +494,18 @@ pub fn interfaceOf(s: *const Session, object: Handle) ?*const Interface {
 
 pub fn setUserData(s: *Session, object: Handle, expected: *const Interface, data: ?*anyopaque, func: ?*const anyopaque) error{InvalidObject}!void {
     if (s.failure != null) return error.InvalidObject;
-    const entry = try s.lookup(object, expected);
+    const entry = s.lookup(object, expected) catch |err| {
+        if (data == null and func == null and s.cancelDeferred(object, expected)) return;
+        // A server-created occurrence can have queued its terminal event
+        // before the deferred introduction is delivered to its owner.
+        if (func != null and s.bindDeferred(object, expected, data, func)) return;
+        return err;
+    };
+    if (func == null or entry.user_fn != null) {
+        _ = s.cancelDeferred(object, expected);
+    } else {
+        _ = s.bindDeferred(object, expected, data, func);
+    }
     entry.user_data = data;
     entry.user_fn = func;
 }
@@ -440,7 +588,10 @@ pub inline fn requestKnown(s: *Session, object: Handle, comptime iface: *const I
         sig.args[0].interface != null and
         std.mem.eql(u8, sig.args[0].interface.?.name, "wl_registry"))
     {
-        s.objects.destroy(checked.wire_args[0].object);
+        const id = checked.wire_args[0].object;
+        const entry = s.objects.getLive(id).?;
+        _ = s.cancelDeferred(.{ .id = id, .stamp = s.stampFor(entry) }, null);
+        s.objects.destroy(id);
     }
 }
 
@@ -473,12 +624,19 @@ inline fn publishRequest(s: *Session, object: ObjectId, opcode: u16, sig: Interf
     wire.encode(s.out.addManyAsSliceAssumeCapacity(size), object, opcode, args);
     if (fd_count > 0) s.out_marks.appendAssumeCapacity(.{ .end = s.out.items.len, .fds = s.out_fds.items.len });
 
-    if (sig.destructor) s.objects.destroy(object);
+    if (sig.destructor) {
+        const entry = s.objects.getLive(object).?;
+        _ = s.cancelDeferred(.{ .id = object, .stamp = s.stampFor(entry) }, null);
+        s.objects.destroy(object);
+    }
 }
 
 /// Internal claim query: includes only descriptors still owned here.
 pub fn ownsDescriptor(s: *const Session, fd: Fd) bool {
     if (s.fd_ops == null) return false;
+    for (s.deferred.items) |retained| for (retained.args) |arg| {
+        if (arg == .fd and arg.fd == fd) return true;
+    };
     return std.mem.indexOfScalar(Fd, s.out_fds.items[s.out_fds_head..], fd) != null or
         std.mem.indexOfScalar(Fd, s.unreadFds(), fd) != null or
         std.mem.indexOfScalar(Fd, s.discardedFds(), fd) != null;
@@ -635,7 +793,7 @@ pub fn feed(s: *Session, bytes: []const u8) bounded.Error!void {
 /// an event or put in `discardedFds`.
 pub fn receivedFd(s: *Session, fd: Fd) bounded.Error!void {
     const unread = s.in_fds.items.len - s.in_fds_head;
-    if (unread >= s.limits.incoming_fds - s.discarded_fds.items.len) return error.CapacityExceeded;
+    if (unread >= s.limits.incoming_fds - s.discarded_fds.items.len - s.deferred_fds) return error.CapacityExceeded;
     if (s.in_fds_head > 0 and s.in_fds.items.len == s.in_fds.capacity) {
         std.mem.copyForwards(Fd, s.in_fds.items[0..unread], s.in_fds.items[s.in_fds_head..]);
         s.in_fds.shrinkRetainingCapacity(unread);

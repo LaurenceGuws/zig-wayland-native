@@ -274,3 +274,193 @@ test "R4 unread received descriptor closes even when no allocation is possible" 
     fixture.deinit();
     try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(pipe_fds[0], linux.F.GETFD, 0)));
 }
+
+const SelectReceipt = struct {
+    serial: ?u32 = null,
+    fn onEvent(self: *SelectReceipt, _: *Connection, _: wl.Callback, event: wl.Callback.Event) void {
+        self.serial = event.done.callback_data;
+    }
+};
+
+test "selective dispatch retains unrelated strings and exact terminal callback occurrences" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
+    var globals: Globals = .{};
+    defer globals.deinit();
+    try p.conn.setListener(registry, &globals, Globals.onEvent);
+    const ordinary = try display.sync(p.conn.requests());
+    const selected = try display.sync(p.conn.requests());
+    var ordinary_receipt: SelectReceipt = .{};
+    var selected_receipt: SelectReceipt = .{};
+    try p.conn.setListener(ordinary, &ordinary_receipt, SelectReceipt.onEvent);
+    try p.conn.setListener(selected, &selected_receipt, SelectReceipt.onEvent);
+    try p.send(registry.id, &wl.Registry.interface, 0, &.{ .{ .uint = 3 }, .{ .string = "wl_shm" }, .{ .uint = 2 } }, &.{});
+    try p.send(ordinary.id, &wl.Callback.interface, 0, &.{.{ .uint = 23 }}, &.{});
+    try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(ordinary.id) }}, &.{});
+    try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 71 }}, &.{});
+    try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(selected.id) }}, &.{});
+    _ = try p.conn.readSome();
+    try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
+    try testing.expectEqual(@as(?u32, 71), selected_receipt.serial);
+    try testing.expectEqual(@as(?u32, null), ordinary_receipt.serial);
+    try testing.expectEqual(@as(usize, 0), globals.names.items.len);
+    try testing.expectEqual(@as(usize, 2), try p.conn.dispatchPending());
+    try testing.expectEqual(@as(?u32, 23), ordinary_receipt.serial);
+    try testing.expectEqualStrings("wl_shm", globals.names.items[0]);
+}
+
+test "retiring a deferred callback cancels it even after server delete_id" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const ordinary = try display.sync(p.conn.requests());
+    const selected = try display.sync(p.conn.requests());
+    var ordinary_receipt: SelectReceipt = .{};
+    var selected_receipt: SelectReceipt = .{};
+    try p.conn.setListener(ordinary, &ordinary_receipt, SelectReceipt.onEvent);
+    try p.conn.setListener(selected, &selected_receipt, SelectReceipt.onEvent);
+    try p.send(ordinary.id, &wl.Callback.interface, 0, &.{.{ .uint = 23 }}, &.{});
+    try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(ordinary.id) }}, &.{});
+    try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 71 }}, &.{});
+    _ = try p.conn.readSome();
+    try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
+    try p.conn.retireCallback(ordinary);
+    const replacement = try display.sync(p.conn.requests());
+    try testing.expectEqual(ordinary.id, replacement.id);
+    try testing.expect(ordinary.stamp != replacement.stamp);
+    try testing.expectEqual(@as(usize, 0), try p.conn.dispatchPending());
+    try testing.expectEqual(@as(?u32, null), ordinary_receipt.serial);
+}
+
+test "selected wait preserves deferred keymap descriptor ownership until ordinary delivery" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
+    const seat = try registry.bind(p.conn.requests(), 1, wl.Seat, 7);
+    const keyboard = try seat.getKeyboard(p.conn.requests());
+    const selected = try display.sync(p.conn.requests());
+    var keymap: Keymap = .{};
+    var receipt: SelectReceipt = .{};
+    try p.conn.setListener(keyboard, &keymap, Keymap.onEvent);
+    try p.conn.setListener(selected, &receipt, SelectReceipt.onEvent);
+    var pipe: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    try testing.expectEqual(@as(usize, 6), linux.write(pipe[1], "keymap", 6));
+    _ = linux.close(pipe[1]);
+    try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
+    _ = linux.close(pipe[0]);
+    try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
+    while (receipt.serial == null) {
+        _ = try p.conn.readSome();
+        _ = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+    }
+    try testing.expectEqual(@as(u32, 0), keymap.size);
+    try testing.expectEqual(@as(usize, 1), try p.conn.dispatchPending());
+    try testing.expectEqualStrings("keymap", keymap.contents[0..keymap.len]);
+}
+
+test "local keyboard retirement closes a deferred keymap descriptor without calling its owner" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
+    const seat = try registry.bind(p.conn.requests(), 1, wl.Seat, 7);
+    const keyboard = try seat.getKeyboard(p.conn.requests());
+    const selected = try display.sync(p.conn.requests());
+    var keymap: Keymap = .{};
+    var receipt: SelectReceipt = .{};
+    try p.conn.setListener(keyboard, &keymap, Keymap.onEvent);
+    try p.conn.setListener(selected, &receipt, SelectReceipt.onEvent);
+    var pipe: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe[1]);
+    try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
+    _ = linux.close(pipe[0]);
+    try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
+    while (receipt.serial == null) {
+        _ = try p.conn.readSome();
+        _ = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+    }
+    var writable: [1]linux.pollfd = .{.{ .fd = pipe[1], .events = linux.POLL.OUT, .revents = 0 }};
+    _ = linux.poll(&writable, 1, 0);
+    try testing.expect(writable[0].revents & linux.POLL.ERR == 0);
+    try keyboard.release(p.conn.requests());
+    writable[0].revents = 0;
+    _ = linux.poll(&writable, 1, 0);
+    try testing.expect(writable[0].revents & linux.POLL.ERR != 0);
+    try testing.expectEqual(@as(usize, 0), try p.conn.dispatchPending());
+    try testing.expectEqual(@as(u32, 0), keymap.size);
+}
+
+const OfferReceipt = struct {
+    offer: ?wl.DataOffer = null,
+    received: bool = false,
+    fn onOffer(self: *OfferReceipt, _: *Connection, _: wl.DataOffer, ev: wl.DataOffer.Event) !void {
+        switch (ev) {
+            .offer => |value| {
+                try testing.expectEqualStrings("text/plain", value.mime_type);
+                self.received = true;
+            },
+            else => {},
+        }
+    }
+    fn onDevice(self: *OfferReceipt, conn: *Connection, _: wl.DataDevice, ev: wl.DataDevice.Event) !void {
+        switch (ev) {
+            .data_offer => |value| {
+                self.offer = value.id;
+                try conn.setListener(value.id, self, onOffer);
+            },
+            else => {},
+        }
+    }
+};
+
+test "deferred server child introduction retains events arriving before listener installation" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
+    const seat = try registry.bind(p.conn.requests(), 1, wl.Seat, 7);
+    const manager = try registry.bind(p.conn.requests(), 2, wl.DataDeviceManager, 3);
+    const data = try manager.getDataDevice(p.conn.requests(), seat);
+    const selected = try display.sync(p.conn.requests());
+    var offered: OfferReceipt = .{};
+    var receipt: SelectReceipt = .{};
+    try p.conn.setListener(data, &offered, OfferReceipt.onDevice);
+    try p.conn.setListener(selected, &receipt, SelectReceipt.onEvent);
+    const server_id: protocol.ObjectId = @fromBackingInt(protocol.ObjectId.server_start);
+    try p.send(data.id, &wl.DataDevice.interface, 0, &.{.{ .new_id = server_id }}, &.{});
+    try p.send(server_id, &wl.DataOffer.interface, 0, &.{.{ .string = "text/plain" }}, &.{});
+    try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
+    _ = try p.conn.readSome();
+    try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
+    try testing.expect(offered.offer == null and !offered.received);
+    try testing.expectEqual(@as(usize, 2), try p.conn.dispatchPending());
+    try testing.expect(offered.offer != null and offered.received);
+}
+
+test "selective dispatch fails closed when deferred storage budget is exhausted" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+    const registry = try display.getRegistry(p.conn.requests());
+    const selected = try display.sync(p.conn.requests());
+    var globals: Globals = .{};
+    defer globals.deinit();
+    try p.conn.setListener(registry, &globals, Globals.onEvent);
+    const text: [4000:0]u8 = @splat('x');
+    for (0..32) |i| {
+        try p.send(registry.id, &wl.Registry.interface, 0, &.{ .{ .uint = @intCast(i + 1) }, .{ .string = &text }, .{ .uint = 1 } }, &.{});
+        _ = try p.conn.readSome();
+        _ = p.conn.dispatchSelected(&.{protocol.handle(selected)}) catch |err| {
+            try testing.expectEqual(error.CapacityExceeded, err);
+            try testing.expectEqual(@as(usize, 0), globals.names.items.len);
+            try testing.expectError(error.ConnectionFailed, p.conn.dispatchPending());
+            return;
+        };
+    }
+    return error.DeferredCapacityNotEnforced;
+}

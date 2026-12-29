@@ -190,12 +190,21 @@ pub const Connection = opaque {
     pub inline fn dispatchPending(c: *Connection) anyerror!usize {
         return c.inner().dispatchPending();
     }
+    /// Deliver only the listed live occurrences, retaining all other decoded
+    /// events for the ordinary reactor. Retained storage and FDs are bounded
+    /// by the incoming budgets; a refused retention fails the connection.
+    /// This is not a nested dispatch API: callbacks still cannot read or pump.
+    pub fn dispatchSelected(c: *Connection, objects: []const protocol.Handle) anyerror!usize {
+        if (objects.len == 0) return error.EmptySelection;
+        return c.inner().dispatchSelected(objects);
+    }
     /// Pull one frame on a connection without listeners. A message borrows
     /// input until the next pull or read and transfers its FDs to the caller.
     pub fn nextFrame(c: *Connection) anyerror!?protocol.Session.Frame {
         const state = c.inner();
         try state.healthy();
         if (state.dispatching) return error.Reentrant;
+        if (state.session.deferred.items.len != 0) return error.ListenerOnPullConnection;
         const decoded = state.session.nextFrame();
         state.closeDiscarded();
         const frame = decoded catch |err| {
@@ -457,28 +466,57 @@ const State = struct {
         if (c.dispatching) return error.Reentrant;
         c.dispatching = true;
         defer c.dispatching = false;
-        return c.dispatchEvents() catch |err| {
+        return c.dispatchEvents(null) catch |err| {
             c.poison(err);
             return err;
         };
     }
 
-    fn dispatchEvents(c: *State) anyerror!usize {
+    fn dispatchSelected(c: *State, objects: []const protocol.Handle) anyerror!usize {
+        try c.healthy();
+        if (c.dispatching) return error.Reentrant;
+        c.dispatching = true;
+        defer c.dispatching = false;
+        return c.dispatchEvents(objects) catch |err| {
+            c.poison(err);
+            return err;
+        };
+    }
+
+    fn discard(msg: protocol.Message) void {
+        for (msg.args) |arg| switch (arg) {
+            .fd => |fd| _ = linux.close(fd),
+            else => {},
+        };
+    }
+
+    fn deliver(c: *State, msg: protocol.Message) anyerror!void {
+        if (msg.user_fn) |f| {
+            const listener: *const Listener = @ptrCast(@alignCast(f));
+            try listener(msg.user_data, c.borrow(), msg);
+        } else discard(msg);
+    }
+
+    fn dispatchEvents(c: *State, objects: ?[]const protocol.Handle) anyerror!usize {
         var count: usize = 0;
+        while (c.session.takeDeferred(objects)) |event| {
+            defer event.deinit(&c.session, true);
+            try c.deliver(event.message);
+            count += 1;
+            try c.healthy();
+        }
         while (true) {
             const next = c.session.nextEvent();
             c.closeDiscarded();
             const msg = try next orelse return count;
-            count += 1;
-            if (msg.user_fn) |f| {
-                const listener: *const Listener = @ptrCast(@alignCast(f));
-                try listener(msg.user_data, c.borrow(), msg);
-            } else {
-                for (msg.args) |arg| switch (arg) {
-                    .fd => |fd| _ = linux.close(fd),
-                    else => {},
-                };
-            }
+            if (msg.selected(objects)) {
+                try c.deliver(msg);
+                count += 1;
+            } else c.session.deferEvent(msg) catch |err| {
+                discard(msg);
+                return err;
+            };
+            try c.healthy();
         }
     }
 
