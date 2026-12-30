@@ -82,7 +82,8 @@ pub const Pair = struct {
     }
 
     /// Reads exactly `bytes.len` bytes the client sent, and whatever file
-    /// descriptors came with them.
+    /// descriptors came with them. Transferred descriptors remain caller-owned
+    /// if a later receive fails; an unappended batch is retired here.
     pub fn receive(p: *Pair, bytes: []u8, fds: *std.ArrayList(Fd)) !void {
         var got: usize = 0;
         while (got < bytes.len) {
@@ -111,7 +112,12 @@ pub const Pair = struct {
                 // zig-audit: acknowledge ptr_cast
                 // reason: The fixture views the kernel-supplied SCM_RIGHTS payload as descriptor words for this exact receive.
                 const data: [*]const Fd = @ptrCast(@alignCast(control[@sizeOf(linux.cmsghdr)..].ptr));
-                try fds.appendSlice(testing.allocator, data[0..n]);
+                fds.appendSlice(testing.allocator, data[0..n]) catch |err| {
+                    // zig-audit: acknowledge discard
+                    // reason: A refused append leaves the entire received batch fixture-owned.
+                    for (data[0..n]) |fd| _ = linux.close(fd);
+                    return err;
+                };
             }
         }
     }
@@ -137,10 +143,15 @@ pub const Pair = struct {
 
     /// Every request the client has sent and not yet been read, parsed.
     /// File descriptors that came with them go in `fds`, or are closed if it
-    /// is null. Free with `freeRequests`.
+    /// is null. Previously transferred descriptors remain caller-owned even
+    /// if a later receive or allocation fails. Free with `freeRequests`.
     pub fn requests(p: *Pair, fds: ?*std.ArrayList(Fd)) ![]Request {
+        return p.requestsAlloc(fds, testing.allocator);
+    }
+
+    fn requestsAlloc(p: *Pair, fds: ?*std.ArrayList(Fd), allocator: std.mem.Allocator) ![]Request {
         var bytes: std.ArrayList(u8) = .empty;
-        defer bytes.deinit(testing.allocator);
+        defer bytes.deinit(allocator);
         var buf: [4096]u8 align(4) = undefined;
         while (true) {
             var iov: [1]std.posix.iovec = .{.{ .base = &buf, .len = buf.len }};
@@ -156,7 +167,6 @@ pub const Pair = struct {
             };
             const rc = linux.recvmsg(p.server, &msg, linux.MSG.DONTWAIT | linux.MSG.CMSG_CLOEXEC);
             if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-            try bytes.appendSlice(testing.allocator, buf[0..rc]);
             if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
                 // zig-audit: acknowledge ptr_cast
                 // reason: The fake peer reads the populated Linux ancillary header from its explicitly aligned receive buffer.
@@ -167,26 +177,38 @@ pub const Pair = struct {
                 // zig-audit: acknowledge ptr_cast
                 // reason: The fixture views the kernel-supplied SCM_RIGHTS payload as descriptor words for this exact receive.
                 const data: [*]const Fd = @ptrCast(@alignCast(control[@sizeOf(linux.cmsghdr)..].ptr));
-                for (data[0..n]) |fd| {
+                if (fds) |list| {
+                    list.appendSlice(testing.allocator, data[0..n]) catch |err| {
+                        // zig-audit: acknowledge discard
+                        // reason: A refused append leaves the entire received batch fixture-owned.
+                        for (data[0..n]) |fd| _ = linux.close(fd);
+                        return err;
+                    };
+                } else {
                     // zig-audit: acknowledge discard
-                    // reason: The request collector transfers received descriptors to the optional caller list or retires them here.
-                    if (fds) |list| try list.append(testing.allocator, fd) else _ = linux.close(fd);
+                    // reason: The caller declined descriptors, so retire the complete received batch here.
+                    for (data[0..n]) |fd| _ = linux.close(fd);
                 }
             }
+            try bytes.appendSlice(allocator, buf[0..rc]);
         }
 
         var list: std.ArrayList(Request) = .empty;
-        errdefer freeRequests(list.items);
+        errdefer {
+            for (list.items) |request| allocator.free(request.words);
+            list.deinit(allocator);
+        }
         var offset: usize = 0;
         while (offset < bytes.items.len) {
             const header = protocol.wire.Header.decode(bytes.items[offset..][0..8]);
             const payload = bytes.items[offset + 8 .. offset + header.size];
-            const words = try testing.allocator.alloc(u32, payload.len / 4);
+            const words = try allocator.alloc(u32, payload.len / 4);
+            errdefer allocator.free(words);
             for (words, 0..) |*w, i| w.* = std.mem.readInt(u32, payload[i * 4 ..][0..4], @import("builtin").cpu.arch.endian());
-            try list.append(testing.allocator, .{ .object = header.object, .opcode = header.opcode, .words = words });
+            try list.append(allocator, .{ .object = header.object, .opcode = header.opcode, .words = words });
             offset += header.size;
         }
-        return list.toOwnedSlice(testing.allocator);
+        return list.toOwnedSlice(allocator);
     }
 };
 
@@ -194,4 +216,19 @@ pub const Pair = struct {
 pub fn freeRequests(list: []const Request) void {
     for (list) |r| testing.allocator.free(r.words);
     testing.allocator.free(list);
+}
+
+test "request collection allocation refusal releases partial request storage" {
+    const wl = @import("wayland-protocols").wl;
+    for (0..3) |fail_index| {
+        var p: Pair = try .init();
+        defer p.deinit();
+        const display: wl.Display = .{ .id = .display, .stamp = p.conn.requests().display().stamp };
+        const registry = try display.getRegistry(p.conn.requests());
+        try testing.expectEqual(@as(u32, 2), @backingInt(registry.id));
+        try p.conn.flush();
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        try testing.expectError(error.OutOfMemory, p.requestsAlloc(null, failing.allocator()));
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
