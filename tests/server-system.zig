@@ -25,7 +25,13 @@ const Trace = struct {
     formats: [2]u32 = undefined,
     format_count: usize = 0,
 
+    // zig-audit: acknowledge anyopaque
+    // reason: The C registry global callback receives the exact caller-owned Trace installed with the registry listener.
     fn global(context: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32, interface: [*c]const u8, version: u32) callconv(.c) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The original registry global Trace pointer is supplied to the C listener at its natural alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete registry global Trace type of the exact context paired with this C callback.
         const trace: *Trace = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, std.mem.span(interface), "wl_fixes") and version == 1) {
             trace.name = name;
@@ -43,18 +49,38 @@ const Trace = struct {
             trace.output_announcements += 1;
         }
     }
+    // zig-audit: acknowledge anyopaque
+    // reason: The C registry removal callback uses the same installed registry Trace context.
     fn removed(context: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callconv(.c) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The original registry removal Trace pointer is supplied to the C listener at its natural alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete registry removal Trace type of the exact context paired with this C callback.
         const trace: *Trace = @ptrCast(@alignCast(context));
         if (name == trace.output_name) trace.output_removals += 1;
     }
+    // zig-audit: acknowledge anyopaque
+    // reason: The C display-sync callback receives the exact Trace installed for that callback occurrence.
     fn done(context: ?*anyopaque, callback: ?*c.struct_wl_callback, value: u32) callconv(.c) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The original sync callback Trace pointer is supplied to the C listener at its natural alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete sync callback Trace type of the exact context paired with this C callback.
         const trace: *Trace = @ptrCast(@alignCast(context));
+        // zig-audit: acknowledge ptr_cast
+        // reason: The generic libwayland wl_proxy ID accessor receives the exact sync callback proxy through its C base type.
         trace.callback_id = c.wl_proxy_get_id(@ptrCast(callback));
         trace.data = value;
         trace.dones += 1;
         c.wl_callback_destroy(callback);
     }
+    // zig-audit: acknowledge anyopaque
+    // reason: The C SHM format callback receives the fixture Trace installed with this listener.
     fn format(context: ?*anyopaque, _: ?*c.struct_wl_shm, value: u32) callconv(.c) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The original SHM format Trace pointer is supplied to the C listener at its natural alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete SHM format Trace type of the exact context paired with this C callback.
         const trace: *Trace = @ptrCast(@alignCast(context));
         std.debug.assert(trace.format_count < trace.formats.len);
         trace.formats[trace.format_count] = value;
@@ -91,7 +117,11 @@ test "system client binds registry retires it and reuses actual ID" {
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(&peer, display, &trace, 1);
     try equal(@as(u32, 1), trace.globals);
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the actual registry proxy through its C base type.
     const old_id = c.wl_proxy_get_id(@ptrCast(registry));
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_fixes proxy for this exact interface; restore its C type after checking non-null.
     const fixes: *c.struct_wl_fixes = @ptrCast(c.wl_registry_bind(registry, trace.name, &c.wl_fixes_interface, 1) orelse return error.Fixes);
     c.wl_fixes_destroy_registry(fixes, registry);
     c.wl_registry_destroy(registry);
@@ -101,6 +131,8 @@ test "system client binds registry retires it and reuses actual ID" {
     const fresh = c.wl_display_get_registry(display) orelse return error.Registry;
     // libwayland uses the last returned callback ID first; the next callback
     // will reuse the retired registry ID.
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the fresh registry proxy through its C base type.
     try expect(old_id != c.wl_proxy_get_id(@ptrCast(fresh)));
     try equal(@as(c_int, 0), c.wl_registry_add_listener(fresh, &Trace.registry_listener, &trace));
     try drive(&peer, display, &trace, 3);
@@ -117,6 +149,8 @@ fn makeBacking(size: usize) !i32 {
     const rc = linux.memfd_create("system-private-shm-test", linux.MFD.CLOEXEC);
     if (linux.errno(rc) != .SUCCESS) return error.Memfd;
     const fd: i32 = @intCast(rc);
+    // zig-audit: acknowledge discard
+    // reason: A newly created backing whose sizing failed remains locally owned; retire the exact descriptor once.
     errdefer _ = linux.close(fd);
     try equal(@as(usize, 0), linux.ftruncate(fd, @intCast(size)));
     return fd;
@@ -159,23 +193,34 @@ test "system client transfers backing and independently retires two pool lifetim
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(peer, display.?, &trace, 1);
     try expect(trace.shm_name != 0);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_shm proxy for this exact interface; restore its C type after checking non-null.
     const shm: *c.struct_wl_shm = @ptrCast(c.wl_registry_bind(registry, trace.shm_name, &c.wl_shm_interface, 1) orelse return error.Shm);
     try equal(@as(c_int, 0), c.wl_shm_add_listener(shm, &Trace.shm_listener, &trace));
     const original = try makeBacking(8192);
+    // zig-audit: acknowledge discard
+    // reason: Retire the test-owned original backing after the independent libwayland descriptor-transfer witness.
     defer _ = linux.close(original);
     var transferred = try makeBacking(4096);
     defer if (transferred >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup applies only while this original backing endpoint has not already been explicitly retired.
         _ = linux.close(transferred);
     };
     const first = c.wl_shm_create_pool(shm, original, 4096) orelse return error.Pool;
     const second = c.wl_shm_create_pool(shm, transferred, 4096) orelse return error.Pool;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the first SHM pool proxy through its C base type.
     const first_id = c.wl_proxy_get_id(@ptrCast(first));
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the second SHM pool proxy through its C base type.
     const second_id = c.wl_proxy_get_id(@ptrCast(second));
     try drive(peer, display.?, &trace, 2);
     try equal(@as(usize, 2), trace.format_count);
     try equal([2]u32{ c.WL_SHM_FORMAT_ARGB8888, c.WL_SHM_FORMAT_XRGB8888 }, trace.formats);
-    _ = linux.close(transferred);
+    const close_status = linux.errno(linux.close(transferred));
     transferred = -1;
+    try equal(linux.E.SUCCESS, close_status);
     try equal(@as(?usize, 4096), fixture.poolSize(@fromBackingInt(@intCast(first_id))));
     try equal(@as(?usize, 4096), fixture.poolSize(@fromBackingInt(@intCast(second_id))));
     const a = try PoolObservation.get(&fixture, first_id);
@@ -203,6 +248,8 @@ test "system client transfers backing and independently retires two pool lifetim
 
     // Retire local proxy storage without sending the second pool destructor.
     // The server still owns its received FD until the actual socket EOF.
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland local proxy destructor releases the second pool’s local proxy without sending a destructor.
     c.wl_proxy_destroy(@ptrCast(second));
     c.wl_shm_destroy(shm);
     c.wl_registry_destroy(registry);
@@ -226,18 +273,28 @@ test "independent system client buffers retain backing after pool lifetime and r
     defer c.wl_registry_destroy(registry);
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(peer, display, &trace, 1);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_shm proxy for this exact interface; restore its C type after checking non-null.
     const shm: *c.struct_wl_shm = @ptrCast(c.wl_registry_bind(registry, trace.shm_name, &c.wl_shm_interface, 1) orelse return error.Shm);
     defer c.wl_shm_destroy(shm);
     try equal(@as(c_int, 0), c.wl_shm_add_listener(shm, &Trace.shm_listener, &trace));
     const original = try makeBacking(8192);
+    // zig-audit: acknowledge discard
+    // reason: Retire the test-owned original backing after the independent libwayland descriptor-transfer witness.
     defer _ = linux.close(original);
     const marker = [_]u8{ 0x11, 0x32, 0x54, 0x76 };
     try equal(marker.len, linux.pwrite(original, &marker, marker.len, 1024));
     const pool = c.wl_shm_create_pool(shm, original, 4096) orelse return error.Pool;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the exact SHM pool proxy through its C base type.
     const pool_id = c.wl_proxy_get_id(@ptrCast(pool));
     const a = c.wl_shm_pool_create_buffer(pool, 0, 16, 16, 64, c.WL_SHM_FORMAT_ARGB8888) orelse return error.Buffer;
     const b = c.wl_shm_pool_create_buffer(pool, 1024, 16, 16, 64, c.WL_SHM_FORMAT_XRGB8888) orelse return error.Buffer;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the first actual buffer proxy through its C base type.
     const a_id = c.wl_proxy_get_id(@ptrCast(a));
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the second actual buffer proxy through its C base type.
     const b_id = c.wl_proxy_get_id(@ptrCast(b));
     try drive(peer, display, &trace, 2);
     try equal(@as(usize, 2), trace.format_count);
@@ -289,20 +346,34 @@ fn invalidSystemBuffer(invalid_format: bool) !void {
     defer c.wl_display_disconnect(display);
     var trace: Trace = .{};
     const registry = c.wl_display_get_registry(display) orelse return error.Registry;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland local proxy destructor releases the registry proxy after the terminal-error fixture.
     defer c.wl_proxy_destroy(@ptrCast(registry));
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(peer, display, &trace, 1);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_shm proxy for this exact interface; restore its C type after checking non-null.
     const shm: *c.struct_wl_shm = @ptrCast(c.wl_registry_bind(registry, trace.shm_name, &c.wl_shm_interface, 1) orelse return error.Shm);
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland local proxy destructor releases the SHM proxy after the terminal-error fixture.
     defer c.wl_proxy_destroy(@ptrCast(shm));
     try equal(@as(c_int, 0), c.wl_shm_add_listener(shm, &Trace.shm_listener, &trace));
     const fd = try makeBacking(4096);
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this original backing while the other peer owns duplicates; close the original once on exit.
     defer _ = linux.close(fd);
     const pool = c.wl_shm_create_pool(shm, fd, 4096) orelse return error.Pool;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland local proxy destructor releases the pool proxy after the terminal-error fixture.
     defer c.wl_proxy_destroy(@ptrCast(pool));
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the exact SHM pool proxy through its C base type.
     const pool_id = c.wl_proxy_get_id(@ptrCast(pool));
     try drive(peer, display, &trace, 2);
     const witness = try PoolObservation.get(&fixture, pool_id);
     const invalid = c.wl_shm_pool_create_buffer(pool, if (invalid_format) 0 else 4080, 8, 8, 32, if (invalid_format) 2 else c.WL_SHM_FORMAT_ARGB8888) orelse return error.Buffer;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland local proxy destructor releases the locally reserved invalid buffer proxy after the terminal-error fixture.
     defer c.wl_proxy_destroy(@ptrCast(invalid));
     try expect(c.wl_display_flush(display) >= 0);
     try peer.turn();
@@ -330,8 +401,16 @@ test "system client observes out-of-bounds extent wire error" {
 const Releases = struct {
     id: u32,
     count: usize = 0,
+    // zig-audit: acknowledge anyopaque
+    // reason: The C buffer release listener receives that specific buffer’s Releases receipt context.
     fn release(context: ?*anyopaque, buffer: ?*c.struct_wl_buffer) callconv(.c) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The original buffer-specific Releases pointer is supplied to the C listener at its natural alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete buffer-specific Releases type of the exact context paired with this C callback.
         const trace: *Releases = @ptrCast(@alignCast(context));
+        // zig-audit: acknowledge ptr_cast
+        // reason: The generic libwayland wl_proxy ID accessor receives the buffer that emitted the C release callback through its C base type.
         std.debug.assert(c.wl_proxy_get_id(@ptrCast(buffer)) == trace.id);
         trace.count += 1;
     }
@@ -353,23 +432,37 @@ test "system client observes pending replacement, commit, detach and final surfa
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(peer, display, &trace, 1);
     try expect(trace.compositor_name != 0);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_compositor proxy for this exact interface; restore its C type after checking non-null.
     const compositor: *c.struct_wl_compositor = @ptrCast(c.wl_registry_bind(registry, trace.compositor_name, &c.wl_compositor_interface, 1) orelse return error.Compositor);
     defer c.wl_compositor_destroy(compositor);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_shm proxy for this exact interface; restore its C type after checking non-null.
     const shm: *c.struct_wl_shm = @ptrCast(c.wl_registry_bind(registry, trace.shm_name, &c.wl_shm_interface, 1) orelse return error.Shm);
     defer c.wl_shm_destroy(shm);
     try equal(@as(c_int, 0), c.wl_shm_add_listener(shm, &Trace.shm_listener, &trace));
     const fd = try makeBacking(4096);
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this original backing while the other peer owns duplicates; close the original once on exit.
     defer _ = linux.close(fd);
     const pool = c.wl_shm_create_pool(shm, fd, 4096) orelse return error.Pool;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the exact SHM pool proxy through its C base type.
     const pool_id = c.wl_proxy_get_id(@ptrCast(pool));
     const a = c.wl_shm_pool_create_buffer(pool, 0, 8, 8, 32, c.WL_SHM_FORMAT_ARGB8888) orelse return error.Buffer;
     const b = c.wl_shm_pool_create_buffer(pool, 256, 8, 8, 32, c.WL_SHM_FORMAT_XRGB8888) orelse return error.Buffer;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the first actual buffer proxy through its C base type.
     var ar: Releases = .{ .id = c.wl_proxy_get_id(@ptrCast(a)) };
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the second actual buffer proxy through its C base type.
     var br: Releases = .{ .id = c.wl_proxy_get_id(@ptrCast(b)) };
     try equal(@as(c_int, 0), c.wl_buffer_add_listener(a, &Releases.listener, &ar));
     try equal(@as(c_int, 0), c.wl_buffer_add_listener(b, &Releases.listener, &br));
     const surface = c.wl_compositor_create_surface(compositor) orelse return error.Surface;
     const sibling = c.wl_compositor_create_surface(compositor) orelse return error.Surface;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the actual created surface proxy through its C base type.
     const surface_id = c.wl_proxy_get_id(@ptrCast(surface));
     try drive(peer, display, &trace, 2);
     const index = for (fixture.surfaces, 0..) |slot, i| {
@@ -494,9 +587,13 @@ test "independent system client exercises caller-owned compositor and region han
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(&peer, display, &trace, 1);
     try equal(@as(u32, 9), trace.compositor_name);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_compositor proxy for this exact interface; restore its C type after checking non-null.
     const compositor: *c.struct_wl_compositor = @ptrCast(c.wl_registry_bind(registry, trace.compositor_name, &c.wl_compositor_interface, 1) orelse return error.Compositor);
     defer c.wl_compositor_destroy(compositor);
     const region = c.wl_compositor_create_region(compositor) orelse return error.Region;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The generic libwayland wl_proxy ID accessor receives the actual created region proxy through its C base type.
     const id: Id = @fromBackingInt(c.wl_proxy_get_id(@ptrCast(region)));
     c.wl_region_add(region, -5, 7, 90, 41);
     try drive(&peer, display, &trace, 2);
@@ -539,9 +636,19 @@ test "independent system keyboard receives a real server-owned descriptor" {
                 .release => try peer.retireResource(object, peer.resource(object).?.stamp),
             }
         }
+        // zig-audit: acknowledge anyopaque
+        // reason: The C wl_seat listener ABI requires a user context even though this fixture ignores capabilities.
         fn caps(_: ?*anyopaque, _: ?*c.struct_wl_seat, _: u32) callconv(.c) void {}
+        // zig-audit: acknowledge anyopaque
+        // reason: The C keyboard listener receives the caller’s exact stable keymap receipt context.
         fn keymap(context: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, fd: i32, length: u32) callconv(.c) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The original keyboard keymap External pointer is supplied to the C listener at its natural alignment.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore the concrete keyboard keymap External type of the exact context paired with this C callback.
             const t: *@This() = @ptrCast(@alignCast(context));
+            // zig-audit: acknowledge discard
+            // reason: The C keymap event transfers this exact descriptor to the listener; retire it on every callback return.
             defer _ = linux.close(fd);
             if (length != t.received.len + t.keymaps) {
                 t.ordered = false;
@@ -564,6 +671,8 @@ test "independent system keyboard receives a real server-owned descriptor" {
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     const fd = try makeBacking(4096);
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this original backing while the other peer owns duplicates; close the original once on exit.
     defer _ = linux.close(fd);
     try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
     var external: External = .{ .fd = fd };
@@ -576,6 +685,8 @@ test "independent system keyboard receives a real server-owned descriptor" {
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(&peer, display, &trace, 1);
     try equal(@as(u32, 13), trace.seat_name);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_seat proxy for this exact interface; restore its C type after checking non-null.
     const seat: *c.struct_wl_seat = @ptrCast(c.wl_registry_bind(registry, trace.seat_name, &c.wl_seat_interface, 7) orelse return error.Seat);
     try equal(@as(c_int, 0), c.wl_seat_add_listener(seat, &External.seat_listener, &external));
     const keyboard = c.wl_seat_get_keyboard(seat) orelse return error.Keyboard;
@@ -636,17 +747,37 @@ test "independent system data device receives and reuses an introduced server ID
         fn offerDestroyed(_: *server.Peer, _: Id, _: server.Resource, t: *@This(), reason: server.DestroyReason) void {
             if (reason == .retired) t.destroyed += 1;
         }
+        // zig-audit: acknowledge anyopaque
+        // reason: The C data-device new-offer callback receives the exact caller-owned External context.
         fn newOffer(context: ?*anyopaque, _: ?*c.struct_wl_data_device, offer: ?*c.struct_wl_data_offer) callconv(.c) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The original data-device offer External pointer is supplied to the C listener at its natural alignment.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore the concrete data-device offer External type of the exact context paired with this C callback.
             const t: *@This() = @ptrCast(@alignCast(context));
             t.offer = offer;
+            // zig-audit: acknowledge ptr_cast
+            // reason: The generic libwayland wl_proxy ID accessor receives the server-created data-offer proxy through its C base type.
             t.offer_id = c.wl_proxy_get_id(@ptrCast(offer));
             if (c.wl_data_offer_add_listener(offer, &offer_listener, t) != 0) t.listener_ok = false;
         }
+        // zig-audit: acknowledge anyopaque
+        // reason: The C data-offer listener is installed with the same exact External receipt context.
         fn mime(context: ?*anyopaque, _: ?*c.struct_wl_data_offer, value: [*c]const u8) callconv(.c) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The original data-offer External pointer is supplied to the C listener at its natural alignment.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore the concrete data-offer External type of the exact context paired with this C callback.
             const t: *@This() = @ptrCast(@alignCast(context));
             if (std.mem.eql(u8, std.mem.span(value), "text/plain")) t.mime_count += 1;
         }
+        // zig-audit: acknowledge anyopaque
+        // reason: The C data-device selection callback receives its installed External context.
         fn selection(context: ?*anyopaque, _: ?*c.struct_wl_data_device, offer: ?*c.struct_wl_data_offer) callconv(.c) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The original data-device selection External pointer is supplied to the C listener at its natural alignment.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore the concrete data-device selection External type of the exact context paired with this C callback.
             const t: *@This() = @ptrCast(@alignCast(context));
             if (offer != null and offer == t.offer) t.selections += 1;
         }
@@ -668,7 +799,11 @@ test "independent system data device receives and reuses an introduced server ID
     defer c.wl_registry_destroy(registry);
     try equal(@as(c_int, 0), c.wl_registry_add_listener(registry, &Trace.registry_listener, &trace));
     try drive(&peer, display, &trace, 1);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_seat proxy for this exact interface; restore its C type after checking non-null.
     const seat: *c.struct_wl_seat = @ptrCast(c.wl_registry_bind(registry, trace.seat_name, &c.wl_seat_interface, 7) orelse return error.Seat);
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_data_device_manager proxy for this exact interface; restore its C type after checking non-null.
     const manager: *c.struct_wl_data_device_manager = @ptrCast(c.wl_registry_bind(registry, trace.data_manager_name, &c.wl_data_device_manager_interface, 3) orelse return error.Manager);
     defer c.wl_data_device_manager_destroy(manager);
     const device = c.wl_data_device_manager_get_data_device(manager, seat) orelse return error.Device;
@@ -745,6 +880,8 @@ test "independent registries see dynamic global withdrawal and racing bind" {
     try equal(@as(usize, 1), a.output_announcements);
     try equal(@as(usize, 1), b.output_announcements);
     // The client queues a real bind before observing the withdrawal.
+    // zig-audit: acknowledge ptr_cast
+    // reason: libwayland returns an erased newly bound wl_output proxy for this exact interface; restore its C type after checking non-null.
     const output: *c.struct_wl_output = @ptrCast(c.wl_registry_bind(ra, a.output_name, &c.wl_output_interface, 3) orelse return error.Output);
     try peer.withdrawGlobal(41);
     try expect(!peer.globalAvailable(41));
