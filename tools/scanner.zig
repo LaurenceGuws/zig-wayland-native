@@ -11,6 +11,7 @@
 const std = @import("std");
 const scanner = @import("scanner");
 
+/// Parse all named input protocols and write their combined Zig bindings.
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();

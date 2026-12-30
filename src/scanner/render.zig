@@ -25,12 +25,14 @@ const Writer = std.Io.Writer;
 const model = @import("model.zig");
 const wire_max_args = 32;
 
+/// Allocation or invalid generated-protocol input.
 pub const Error = Allocator.Error || error{
     /// The protocols cannot be rendered as given -- a `new_id` naming an
     /// interface none of them define, say. `Diagnostic.message` says what.
     InvalidProtocol,
 };
 
+/// The same bounded diagnostic storage accepted by the parser.
 pub const Diagnostic = @import("parse.zig").Diagnostic;
 
 /// Renders `protocols` into one Zig source file, formatted as `zig fmt`
@@ -48,8 +50,8 @@ pub fn render(gpa: Allocator, protocols: []const model.Protocol, diagnostic: ?*D
         .interfaces = .empty,
         .namespaces = .empty,
     };
-    r.index(protocols) catch |e| return r.propagate(e);
-    r.file(protocols) catch |e| return r.propagate(e);
+    r.index(protocols) catch |e| return Renderer.propagate(e);
+    r.file(protocols) catch |e| return Renderer.propagate(e);
 
     const source = try arena.dupeSentinel(u8, out.written(), 0);
     var tree = try std.zig.Ast.parse(gpa, source, .{});
@@ -57,6 +59,8 @@ pub fn render(gpa: Allocator, protocols: []const model.Protocol, diagnostic: ?*D
     if (tree.errors.len > 0) {
         // The generator itself is wrong. Say where, so it can be fixed.
         var msg: Writer.Allocating = .init(arena);
+        // zig-audit: acknowledge empty_catch
+        // reason: Even if allocated detail fails, report the generated parse error and its line.
         tree.renderError(tree.errors[0], &msg.writer) catch {};
         const loc = tree.tokenLocation(0, tree.errors[0].token);
         return r.fail("the generated code does not parse, at line {d}: {s}", .{ loc.line + 1, msg.written() });
@@ -85,14 +89,17 @@ const Renderer = struct {
     /// Namespace name to the interfaces in it, in the order met.
     namespaces: std.StringArrayHashMapUnmanaged(std.ArrayList(*const Placement)),
 
+    // zig-audit: acknowledge anytype
+    // reason: The comptime diagnostic format determines its heterogeneous argument tuple.
     fn fail(r: *Renderer, comptime fmt: []const u8, args: anytype) Error {
         if (r.diagnostic) |d| d.set(fmt, args);
         return error.InvalidProtocol;
     }
 
     /// Writing to an allocating writer fails only when allocation does.
-    fn propagate(r: *Renderer, e: anyerror) Error {
-        _ = r;
+    // zig-audit: acknowledge anyerror
+    // reason: Normalize inferred allocating-writer error sets at the public two-error boundary.
+    fn propagate(e: anyerror) Error {
         return switch (e) {
             error.InvalidProtocol => error.InvalidProtocol,
             else => error.OutOfMemory,
@@ -305,6 +312,8 @@ const Renderer = struct {
         for (e.entries, 0..) |entry, n| {
             if (entry.value == value) return n;
         }
+        // zig-audit: acknowledge unreachable
+        // reason: Both callers search for the value of an entry in this same enumerated slice.
         unreachable;
     }
 
@@ -545,6 +554,8 @@ const Renderer = struct {
         switch (a.type) {
             .int, .uint, .fixed, .string, .array, .fd => try w.print(".{{ .{t} = {f} }},", .{ a.type, id }),
             .object => try w.print(".{{ .object = protocol.handle({f}) }},", .{id}),
+            // zig-audit: acknowledge unreachable
+            // reason: Both request and event emitters handle new_id before calling outgoingArg.
             .new_id => unreachable,
         }
     }
@@ -616,6 +627,8 @@ const Renderer = struct {
         for (m.args, 0..) |candidate, n| {
             if (candidate.name.ptr == a.name.ptr) return n;
         }
+        // zig-audit: acknowledge unreachable
+        // reason: The selected new_id argument is copied from this exact message argument slice.
         unreachable;
     }
 };

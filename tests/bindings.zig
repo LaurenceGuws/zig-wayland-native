@@ -302,7 +302,7 @@ test "R4 identity rejects old same-type region after numeric id reuse" {
     try old.destroy(s.requests());
     var buf: [64]u8 = undefined;
     try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(old.id) }}));
-    _ = try s.nextEvent();
+    try testing.expectEqual(@as(?protocol.Message, null), try s.nextEvent());
     const fresh = try compositor.createRegion(s.requests());
     try testing.expectEqual(old.id, fresh.id);
     const before = s.queuedBytes();
@@ -440,7 +440,7 @@ test "R4 stale and foreign object arguments are rejected even at direct checked 
     const sb = try cb.createSurface(b.requests());
     const xa = try ra.bind(a.requests(), 2, xdg.WmBase, 1);
     const xb = try rb.bind(b.requests(), 2, xdg.WmBase, 1);
-    _ = xa;
+    try testing.expectEqual(xa.id, xb.id);
     try testing.expectEqual(sa.id, sb.id);
     const reserved = try b.reserveChild(protocol.handle(xb), &xdg.Surface.interface);
     defer b.abortReservation(reserved);
@@ -451,7 +451,7 @@ test "R4 stale and foreign object arguments are rejected even at direct checked 
     try sb.destroy(b.requests());
     var buf: [64]u8 = undefined;
     try b.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(sb.id) }}));
-    _ = try b.nextEvent();
+    try testing.expectEqual(@as(?protocol.Message, null), try b.nextEvent());
     const fresh = try cb.createSurface(b.requests());
     try testing.expectEqual(sb.id, fresh.id);
     try testing.expectError(error.InvalidObject, b.requestKnown(protocol.handle(xb), &xdg.WmBase.interface, 2, &.{ .{ .new_id = reserved }, .{ .object = protocol.handle(sb) } }));
@@ -473,7 +473,7 @@ test "R4 decoded event argument retains exact occurrence after reuse and rejects
     try testing.expectEqual(output.stamp, enter.output.stamp);
     try output.release(s.requests());
     try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(output.id) }}));
-    _ = try s.nextEvent();
+    try testing.expectEqual(@as(?protocol.Message, null), try s.nextEvent());
     const replacement = try registry.bind(s.requests(), 3, wl.Output, 3);
     try testing.expectEqual(output.id, replacement.id);
     try testing.expectError(error.InvalidObject, enter.output.release(s.requests()));
@@ -530,7 +530,7 @@ test "R4 zombie object argument carries dead occurrence until delete_id" {
     try testing.expectEqual(output.stamp, leave.output.stamp);
     try testing.expectError(error.InvalidObject, leave.output.release(s.requests()));
     try s.feed(try event(&buf, .display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(output.id) }}));
-    _ = try s.nextEvent();
+    try testing.expectEqual(@as(?protocol.Message, null), try s.nextEvent());
     try s.feed(try event(&buf, surface.id, &wl.Surface.interface, 1, &.{.{ .object = output.id }}));
     try testing.expectError(error.InvalidMessage, s.nextEvent());
 }

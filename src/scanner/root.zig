@@ -15,14 +15,24 @@
 const parse_ = @import("parse.zig");
 const render_ = @import("render.zig");
 
+/// The arena-backed parsed protocol model.
 pub const model = @import("model.zig");
+/// Parse one protocol XML document.
 pub const parse = parse_.parse;
+/// Failures reported by the XML and protocol parser.
 pub const ParseError = parse_.Error;
+/// Render a mutually referenced set of protocols into Zig bindings.
 pub const render = render_.render;
+/// Failures reported while constructing the bindings.
 pub const RenderError = render_.Error;
+/// Bounded caller-owned diagnostic text shared by parse and render.
 pub const Diagnostic = parse_.Diagnostic;
 
 test {
+    // zig-audit: acknowledge discard
+    // reason: Collect parser tests from the imported module.
     _ = parse_;
+    // zig-audit: acknowledge discard
+    // reason: Collect renderer tests from the imported module.
     _ = render_;
 }

@@ -7,6 +7,7 @@
 //! Everything is read-only once parsed, and every string belongs to the arena
 //! the protocol was parsed into.
 
+/// One XML protocol and its interfaces, borrowing arena-owned strings.
 pub const Protocol = struct {
     name: []const u8,
     copyright: ?[]const u8 = null,
@@ -22,6 +23,7 @@ pub const Description = struct {
     text: ?[]const u8 = null,
 };
 
+/// One wire interface with versioned requests, events and named enums.
 pub const Interface = struct {
     name: []const u8,
     version: u32,
@@ -30,6 +32,7 @@ pub const Interface = struct {
     events: []const Message,
     enums: []const Enum,
 
+    /// Find a named enum in this interface without allocating.
     pub fn findEnum(i: Interface, name: []const u8) ?*const Enum {
         for (i.enums) |*e| {
             if (std.mem.eql(u8, e.name, name)) return e;
@@ -38,6 +41,7 @@ pub const Interface = struct {
     }
 };
 
+/// A request or event signature in wire argument order.
 pub const Message = struct {
     name: []const u8,
     /// `type="destructor"`.
@@ -48,6 +52,7 @@ pub const Message = struct {
     args: []const Arg,
 };
 
+/// One wire argument with optional interface and enum constraints.
 pub const Arg = struct {
     name: []const u8,
     type: Type,
@@ -59,9 +64,11 @@ pub const Arg = struct {
     /// `enum="interface.name"` for one of another's.
     @"enum": ?[]const u8 = null,
 
+    /// The argument kinds defined by the Wayland protocol DTD.
     pub const Type = enum { int, uint, fixed, string, object, new_id, array, fd };
 };
 
+/// A named enumeration or bitfield defined by an interface.
 pub const Enum = struct {
     name: []const u8,
     since: u32 = 1,
@@ -70,6 +77,7 @@ pub const Enum = struct {
     entries: []const Entry,
 };
 
+/// One numeric enum entry and its version metadata.
 pub const Entry = struct {
     name: []const u8,
     value: u32,

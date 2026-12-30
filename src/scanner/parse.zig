@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const zxml = @import("zxml");
 const model = @import("model.zig");
 
+/// XML reading, allocation and protocol-model validation failures.
 pub const Error = zxml.Error || Allocator.Error || error{
     /// The document is not a `<protocol>`, or an element lacks an attribute
     /// the DTD requires, or an attribute has a value it does not allow.
@@ -28,13 +29,18 @@ pub const Diagnostic = struct {
     buffer: [512]u8 = undefined,
     len: usize = 0,
 
+    /// Borrow the diagnostic prefix retained by the last set.
     pub fn message(d: *const Diagnostic) []const u8 {
         return d.buffer[0..d.len];
     }
 
     /// Sets the message, cut short if it does not fit.
+    // zig-audit: acknowledge anytype
+    // reason: The comptime format determines the diagnostic argument tuple.
     pub fn set(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
         var w: std.Io.Writer = .fixed(&d.buffer);
+        // zig-audit: acknowledge empty_catch
+        // reason: A full fixed buffer retains its written prefix; diagnostics must not replace the parser error.
         w.print(fmt, args) catch {};
         d.len = w.end;
     }
@@ -63,6 +69,8 @@ const Parser = struct {
     /// What is being read, for the diagnostic.
     context: []const u8 = "the protocol",
 
+    // zig-audit: acknowledge anytype
+    // reason: Forward the context-prefixed comptime format and its heterogeneous argument tuple.
     fn fail(p: *Parser, comptime fmt: []const u8, args: anytype) Error {
         if (p.diagnostic) |d| d.set("{s}: " ++ fmt, .{p.context} ++ args);
         return error.InvalidProtocol;
