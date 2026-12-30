@@ -40,6 +40,17 @@ $ ./tools/headless.sh
   dma-buf and explicit sync stages too where `/dev/udmabuf` and a render node
   are available. It says so when it skips a stage.
 
+The maintained fork also runs the independent source review gate:
+
+```console
+$ zig-audit check
+```
+
+This checks the Git-owned Zig sources, including build, tools, examples and
+tests, with naming review enabled by default. Retained sharp constructs have
+exact local reasons. The checker is a developer tool, not a product or
+consumer build dependency.
+
 ## Where things live
 
 - `src/scanner` reads protocol XML and renders Zig bindings; `tools/scanner.zig`
