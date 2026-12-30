@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Fd = linux.fd_t;
 
+/// Linux Unix socket admission and pathname connection failure.
 pub const Error = error{
     InvalidSocket,
     NotConnected,
@@ -39,6 +40,8 @@ pub fn validate(fd: Fd) Error!void {
 
     var peer: linux.sockaddr.storage = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    // zig-audit: acknowledge ptr_cast
+    // reason: Pass the sockaddr storage buffer to the generic Linux peer address ABI; inspect its returned length before using it.
     switch (linux.errno(linux.getpeername(fd, @ptrCast(&peer), &len))) {
         .SUCCESS => {},
         .NOTCONN => return error.NotConnected,
@@ -55,6 +58,7 @@ pub fn validate(fd: Fd) Error!void {
     }
 }
 
+/// Linux peer credential record returned by the kernel socket option.
 pub const Credentials = extern struct {
     pid: linux.pid_t,
     uid: linux.uid_t,
@@ -87,6 +91,7 @@ pub fn cookie(fd: Fd) Error!u64 {
     return value;
 }
 
+/// Construct the bounded concrete Linux pathname socket address.
 pub fn unixAddress(path: []const u8) Error!linux.sockaddr.un {
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
@@ -107,6 +112,8 @@ pub fn openPath(path: []const u8) Error!Fd {
         else => return error.Unexpected,
     }
     const fd: Fd = @intCast(rc);
+    // zig-audit: acknowledge discard
+    // reason: The newly created socket remains local until connect succeeds; failed admission retires it once.
     errdefer _ = linux.close(fd);
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
     switch (linux.errno(linux.connect(fd, &address, len))) {
@@ -124,6 +131,7 @@ pub fn openPath(path: []const u8) Error!Fd {
 
 // Kernel operations used by a live protocol descriptor queue.
 const protocol = @import("protocol");
+/// Live Linux descriptor operations installed by the transport into the protocol owner.
 pub const fd_ops: protocol.FdOps = .{
     .duplicate = duplicateFd,
     .validate = validateFd,
@@ -148,6 +156,8 @@ fn validateFd(fd: Fd, require_cloexec: bool) protocol.FdError!void {
 
 fn closeFd(fd: Fd) void {
     // Linux consumes the descriptor on close, including EINTR. No retry.
+    // zig-audit: acknowledge discard
+    // reason: The descriptor is retired by the original queue owner; Linux close must not be retried.
     _ = linux.close(fd);
 }
 
@@ -161,15 +171,19 @@ pub const Progress = union(enum) {
     transferred: struct { bytes: usize, fds: usize },
 };
 
+/// Byte capacity for a Linux SCM_RIGHTS header and aligned descriptor payload.
 pub fn cmsgSpace(fds: usize) usize {
     return @sizeOf(linux.cmsghdr) + std.mem.alignForward(usize, fds * @sizeOf(Fd), @alignOf(linux.cmsghdr));
 }
 
+/// Attempt one nonblocking send of already-bounded bytes and descriptors.
 pub fn send(fd: Fd, bytes: []const u8, fds: []const Fd) error{ ConnectionClosed, OutOfMemory, Unexpected }!Progress {
     var control: [cmsgSpace(protocol.wire.max_fds_out)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
     var controllen: usize = 0;
     if (fds.len > 0) {
         std.debug.assert(fds.len <= protocol.wire.max_fds_out);
+        // zig-audit: acknowledge ptr_cast
+        // reason: Construct the kernel ancillary record in the explicitly aligned local control buffer.
         const header: *linux.cmsghdr = @ptrCast(&control);
         header.* = .{
             .len = @sizeOf(linux.cmsghdr) + fds.len * @sizeOf(Fd),
@@ -200,6 +214,7 @@ pub fn send(fd: Fd, bytes: []const u8, fds: []const Fd) error{ ConnectionClosed,
     };
 }
 
+/// Resolved inherited descriptor or bounded explicit socket pathname.
 pub const Endpoint = union(enum) {
     inherited: Fd,
     path: struct { bytes: [108]u8 = undefined, len: usize = 0 },
@@ -214,6 +229,8 @@ pub fn resolve(environ: *std.process.Environ.Map) (Error || error{ NoRuntimeDir,
             for (text) |ch| if (ch < '0' or ch > '9') break :blk null;
             break :blk std.fmt.parseInt(Fd, text, 10) catch null;
         };
+        // zig-audit: acknowledge discard
+        // reason: Consume the inherited endpoint selector once; its previous presence was already observed and parsed.
         _ = environ.swapRemove("WAYLAND_SOCKET");
         return .{ .inherited = fd orelse return error.InvalidWaylandSocket };
     }

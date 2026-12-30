@@ -1,6 +1,7 @@
 //! Outgoing descriptor authority at checked message admission.
 const Fd = @import("wire.zig").Fd;
 
+/// Outgoing descriptor validation, ownership and duplication failures.
 pub const Error = error{
     InvalidDescriptor,
     DescriptorNotCloexec,
@@ -19,6 +20,7 @@ pub const SendFd = union(enum) {
     move: *Fd,
     fixture: Fd,
 
+    /// Read the current source descriptor number without taking ownership.
     pub fn number(source: SendFd) Fd {
         return switch (source) {
             .duplicate, .fixture => |fd| fd,
@@ -34,7 +36,11 @@ pub const Ops = struct {
     duplicate: *const fn (Fd) Error!Fd,
     validate: *const fn (Fd, bool) Error!void,
     protected_fd: Fd = -1,
+    // zig-audit: acknowledge anyopaque
+    // reason: The caller supplies its own stable descriptor custody context paired with the claimed predicate.
     claim_context: ?*anyopaque = null,
+    // zig-audit: acknowledge anyopaque
+    // reason: This predicate receives the caller-supplied context; the protocol does not access its layout.
     claimed: ?*const fn (*anyopaque, Fd) bool = null,
     close: *const fn (Fd) void,
 };
@@ -67,12 +73,15 @@ pub fn prepare(ops: Ops, sources: []const SendFd, prepared: []Fd) Error!void {
         prepared[count] = switch (source) {
             .duplicate => |fd| try ops.duplicate(fd),
             .move => |slot| slot.*,
+            // zig-audit: acknowledge unreachable
+            // reason: The complete source validation pass rejects socketless fixture descriptors before preparing real descriptors.
             .fixture => unreachable,
         };
         count += 1;
     }
 }
 
+/// Clear the original move slots after the transport accepts the prepared descriptor batch.
 pub fn commitMoves(sources: []const SendFd) void {
     for (sources) |source| if (source == .move) {
         source.move.* = -1;

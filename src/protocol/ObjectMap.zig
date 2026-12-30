@@ -25,6 +25,7 @@ const bounded = @import("bounded.zig");
 /// The largest id the client may allocate.
 pub const client_max: u32 = ObjectId.server_start - 1;
 
+/// One tracked object slot, including exact interface, lifecycle and consumer listener borrow.
 pub const Entry = struct {
     interface: *const Interface,
     info: Info,
@@ -33,10 +34,16 @@ pub const Entry = struct {
     /// the object and dropped with it. The `client` module keeps an object's
     /// listener here, which means a listener can never outlive its object and
     /// be called for whatever reuses the id.
+    // zig-audit: acknowledge anyopaque
+    // reason: The protocol map does not know the consumer context type; the corresponding object listener reconstructs it.
     user_data: ?*anyopaque = null,
+    // zig-audit: acknowledge anyopaque
+    // reason: The consumer supplies its erased callback paired with user_data; the protocol inventory does not call it.
     user_fn: ?*const anyopaque = null,
 
+    /// Client-side reservation, publication, retirement and reusable slot states.
     pub const State = enum(u2) { reserved, live, zombie, vacant };
+    /// Packed object version and lifecycle state.
     pub const Info = packed struct(u32) {
         version: u30,
         state: State = .live,
@@ -57,14 +64,17 @@ free_head: u32 = 0,
 client_limit: usize = 4096,
 server_limit: usize = 1024,
 
+/// Release both owned slot arrays; no consumer callback ownership is transferred.
 pub fn deinit(map: *ObjectMap, gpa: Allocator) void {
     map.client.deinit(gpa);
     map.server.deinit(gpa);
     map.* = undefined;
 }
 
+/// Slot reservation failure or client ID range exhaustion.
 pub const AllocError = bounded.Error || error{OutOfIds};
 
+/// Admit a client-range slot, reusing the existing free list before growing the table.
 pub fn allocate(map: *ObjectMap, gpa: Allocator, entry: Entry) AllocError!ObjectId {
     std.debug.assert(entry.info.state != .vacant);
     if (map.free_head != 0) {
@@ -86,6 +96,7 @@ pub fn allocate(map: *ObjectMap, gpa: Allocator, entry: Entry) AllocError!Object
     return @fromBackingInt(@as(u32, @intCast(id)));
 }
 
+/// Install the initial display slot before any client request creates another object.
 pub fn insertClient(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) bounded.Error!void {
     // wl_display is the only client id installed without a request.
     std.debug.assert(id == .display and map.client.items.len == 0);
@@ -93,8 +104,10 @@ pub fn insertClient(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry)
     map.client.appendSliceAssumeCapacity(&.{ Entry.vacant(0), entry });
 }
 
+/// Server ID admission refuses gaps, non-server IDs and occupied live slots.
 pub const InsertServerError = bounded.Error || error{InvalidNewId};
 
+/// Register a server-range object using ordered admission or reusable retired storage.
 pub fn insertServer(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry) InsertServerError!void {
     if (!id.isServer()) return error.InvalidNewId;
     std.debug.assert(entry.info.state != .vacant);
@@ -108,16 +121,19 @@ pub fn insertServer(map: *ObjectMap, gpa: Allocator, id: ObjectId, entry: Entry)
     } else return error.InvalidNewId;
 }
 
+/// Borrow a tracked nonvacant slot, including reserved and retired occurrences.
 pub fn get(map: *const ObjectMap, id: ObjectId) ?*Entry {
     const e = map.slot(id) orelse return null;
     return if (e.info.state == .vacant) null else e;
 }
 
+/// Borrow only an admitted live slot.
 pub fn getLive(map: *const ObjectMap, id: ObjectId) ?*Entry {
     const entry = map.get(id) orelse return null;
     return if (entry.info.state == .live) entry else null;
 }
 
+/// Retire the listener and mark the object zombie while retaining its event signature.
 pub fn destroy(map: *ObjectMap, id: ObjectId) void {
     const entry = map.get(id) orelse return;
     // Retain the exact event signature until ordered server reuse. A

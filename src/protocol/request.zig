@@ -5,11 +5,12 @@ const std = @import("std");
 const wire = @import("wire.zig");
 const Interface = @import("Interface.zig");
 const Handle = @import("Handle.zig");
-const core = @import("core.zig");
+const bootstrap_interfaces = @import("core.zig");
 const send_fd = @import("send_fd.zig");
 const bounded = @import("bounded.zig");
 const ObjectMap = @import("ObjectMap.zig");
 
+/// Checked request preparation failures, before transport publication.
 pub const Error = send_fd.Error || bounded.Error || ObjectMap.AllocError || wire.EncodeError || error{
     InvalidObject,
     InvalidOpcode,
@@ -18,6 +19,7 @@ pub const Error = send_fd.Error || bounded.Error || ObjectMap.AllocError || wire
     IdentityExhausted,
 };
 
+/// Caller-provided request arguments with exact object handles and explicit descriptor ownership.
 pub const Arg = union(Interface.Kind) {
     int: i32,
     uint: u32,
@@ -29,16 +31,19 @@ pub const Arg = union(Interface.Kind) {
     fd: send_fd.SendFd,
 };
 
+/// Resolved object interface and negotiated version supplied by the backend.
 pub const Metadata = struct { interface: *const Interface, version: u32 };
 
+/// Match exact interface identity, including the known generated bootstrap aliases.
 pub fn interfaceMatches(actual: *const Interface, expected: *const Interface) bool {
     if (actual == expected) return true;
     // Existing bootstrap aliases, checked against the pinned core XML.
-    return (actual == &core.display or actual == &core.registry or actual == &core.callback or
-        expected == &core.display or expected == &core.registry or expected == &core.callback) and
+    return (actual == &bootstrap_interfaces.display or actual == &bootstrap_interfaces.registry or actual == &bootstrap_interfaces.callback or
+        expected == &bootstrap_interfaces.display or expected == &bootstrap_interfaces.registry or expected == &bootstrap_interfaces.callback) and
         std.mem.eql(u8, actual.name, expected.name);
 }
 
+/// Specialize the checked request scratch representation to the signature and backend resolver.
 pub fn Checked(comptime sig: Interface.Signature, comptime Resolver: type) type {
     const Ref = Resolver.Ref;
     return struct {
@@ -57,6 +62,8 @@ pub fn Checked(comptime sig: Interface.Signature, comptime Resolver: type) type 
 /// The optimizer can discard unused representation fields for each
 /// specialized backend. No allocation, erased dispatch or extra table.
 pub inline fn check(
+    // zig-audit: acknowledge anytype
+    // reason: The concrete transport resolver supplies its own exact occurrence references, lookup, and metadata without erased dispatch.
     resolver: anytype,
     object: Handle,
     comptime iface: *const Interface,

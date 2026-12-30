@@ -25,6 +25,8 @@
 //! https://wayland.freedesktop.org/docs/book/Protocol.html#wire-format
 
 const std = @import("std");
+// zig-audit: acknowledge vague_name
+// reason: Native endianness is the Wayland wire format’s specified machine byte order; not a generic implementation label.
 const native_endian = @import("builtin").cpu.arch.endian();
 const Interface = @import("Interface.zig");
 
@@ -59,10 +61,12 @@ pub const ObjectId = enum(u32) {
     /// The first id in the range the server allocates from.
     pub const server_start: u32 = 0xff00_0000;
 
+    /// Test whether the wire ID is in the server-allocated range.
     pub fn isServer(id: ObjectId) bool {
         return @backingInt(id) >= server_start;
     }
 
+    /// Write the numeric wire ID in decimal.
     pub fn format(id: ObjectId, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{d}", .{@backingInt(id)});
     }
@@ -73,6 +77,7 @@ pub const ObjectId = enum(u32) {
 pub const Fixed = enum(i32) {
     _,
 
+    /// Convert a signed 24-bit integer exactly into 24.8 fixed-point form.
     pub fn fromInt(i: i24) Fixed {
         return @fromBackingInt(@as(i32, i) * 256);
     }
@@ -91,6 +96,7 @@ pub const Fixed = enum(i32) {
         return @divTrunc(@backingInt(f), 256);
     }
 
+    /// Convert the signed 24.8 backing value to an exact floating-point value.
     pub fn toDouble(f: Fixed) f64 {
         return @as(f64, @floatFromInt(@backingInt(f))) / 256.0;
     }
@@ -111,12 +117,14 @@ pub const Arg = union(Interface.Kind) {
     fd: Fd,
 };
 
+/// Two-word wire message header containing object, opcode and total byte size.
 pub const Header = struct {
     object: ObjectId,
     opcode: u16,
     /// The whole message, header included, in bytes.
     size: u16,
 
+    /// Read the object ID, size and opcode from a complete header.
     pub fn decode(bytes: *const [header_size]u8) Header {
         const word = std.mem.readInt(u32, bytes[4..8], native_endian);
         return .{
@@ -126,12 +134,14 @@ pub const Header = struct {
         };
     }
 
+    /// Write the complete two-word header in machine byte order.
     pub inline fn encode(h: Header, bytes: *[header_size]u8) void {
         std.mem.writeInt(u32, bytes[0..4], @backingInt(h.object), native_endian);
         std.mem.writeInt(u32, bytes[4..8], @as(u32, h.size) << 16 | h.opcode, native_endian);
     }
 };
 
+/// Wire argument or bounded message-size validation failure.
 pub const EncodeError = error{
     /// The message would be larger than `max_message_size`.
     MessageTooLarge,
@@ -140,6 +150,7 @@ pub const EncodeError = error{
     InvalidArgument,
 };
 
+/// Malformed wire argument or message validation failure.
 pub const DecodeError = error{
     /// The size field is smaller than a header, not a whole number of words,
     /// or disagrees with the arguments the signature says are there.
