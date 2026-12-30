@@ -37,6 +37,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
+// zig-audit: acknowledge vague_name
+// reason: Core is Wayland core protocol bootstrap metadata, not an unspecified implementation layer.
 const core = @import("core.zig");
 const Interface = @import("Interface.zig");
 const ObjectMap = @import("ObjectMap.zig");
@@ -62,6 +64,7 @@ fn allocateOwner(counter: *u32) error{IdentityExhausted}!u32 {
     }
 }
 
+/// Reserve a never-reused process-local owner prefix for occurrence stamps.
 pub fn allocateOwnerPrefix() error{IdentityExhausted}!u64 {
     return @as(u64, try allocateOwner(&last_owner)) << 32;
 }
@@ -76,6 +79,7 @@ pub const Limits = struct {
     server_slots: usize = 1024,
 };
 
+/// Session limit validation, owner identity or bootstrap allocation failure.
 pub const InitError = bounded.Error || error{ InvalidLimits, IdentityExhausted };
 
 gpa: Allocator,
@@ -149,9 +153,14 @@ pub const Message = struct {
     arg_stamps: []const u64,
     /// Whatever was set with `setUserData` on the object, as it was when the
     /// event was decoded.
+    // zig-audit: acknowledge anyopaque
+    // reason: The decoded event carries the exact consumer context stored with its object listener.
     user_data: ?*anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: The decoded event carries the consumer callback paired with that context; the protocol never invokes it.
     user_fn: ?*const anyopaque,
 
+    /// Compare the decoded event interface against the requested interface identity.
     pub fn matches(msg: Message, expected: *const Interface) bool {
         return interfaceMatches(msg.interface, expected);
     }
@@ -163,6 +172,7 @@ pub const Message = struct {
         return false;
     }
 
+    /// Borrow the signature of this already validated decoded event.
     pub fn signature(msg: Message) Interface.Signature {
         return msg.interface.events[msg.opcode];
     }
@@ -178,6 +188,7 @@ pub const DeferredEvent = struct {
     charge: usize,
     fds: usize,
 
+    /// Retire retained event storage and close undelivered owned descriptors.
     pub fn deinit(retained: DeferredEvent, s: *Session, delivered: bool) void {
         if (!delivered) if (s.fd_ops) |ops| {
             for (retained.args) |arg| if (arg == .fd) ops.close(arg.fd);
@@ -252,6 +263,10 @@ pub fn takeDeferred(s: *Session, handles: ?[]const Handle) ?DeferredEvent {
 
 // A deferred server-created object's first events can precede the
 // application installing its listener when its introducing event is delivered.
+// zig-audit: acknowledge anyopaque
+// reason: The consumer installs its own typed context on matching deferred occurrences.
+// zig-audit: acknowledge anyopaque
+// reason: The paired consumer callback is retained unchanged; this protocol owner does not dispatch it.
 fn bindDeferred(s: *Session, handle: Handle, expected: *const Interface, data: ?*anyopaque, func: ?*const anyopaque) bool {
     var bound = false;
     for (s.deferred.items) |*retained| {
@@ -297,14 +312,17 @@ pub const ProtocolError = struct {
     /// Human-readable, and meant for a log rather than for a program.
     message: []const u8,
 
+    /// Write the exact protocol failure diagnostic for logs.
     pub fn format(e: ProtocolError, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const name = if (e.interface) |i| i.name else "unknown";
         try w.print("{s}#{f}: error {d}: {s}", .{ name, e.object, e.code, e.message });
     }
 };
 
+/// Checked request admission and queue preparation failures.
 pub const RequestError = request_admission.Error;
 
+/// Terminal session event decoding, occurrence admission and transport failures.
 pub const EventError = bounded.Error || wire.DecodeError || error{
     TransportFailed,
     IdentityExhausted,
@@ -319,10 +337,12 @@ pub const EventError = bounded.Error || wire.DecodeError || error{
     LateChildRetirement,
 };
 
+/// Create a socket-independent session with default bounded storage limits.
 pub fn init(gpa: Allocator) InitError!Session {
     return initWithLimits(gpa, .{});
 }
 
+/// Validate limits and admit the initial display occurrence with a fresh owner prefix.
 pub fn initWithLimits(gpa: Allocator, limits: Limits) InitError!Session {
     if (limits.incoming_bytes < wire.header_size or limits.outgoing_bytes < wire.header_size or
         limits.client_slots < 2 or limits.client_slots > @as(usize, ObjectMap.client_max) + 1 or
@@ -360,35 +380,51 @@ pub fn deinit(s: *Session) void {
 /// A request-only borrow. Generated protocol methods cannot change socket
 /// ownership, feed/consume input, retire queued FDs, or destroy the session.
 /// The connection owner must remain alive for the lifetime of the borrow.
+// zig-audit: acknowledge opaque_type
+// reason: Generated bindings need request authority only; an opaque borrow prevents session storage or transport lifecycle access.
 pub const Requests = opaque {
     inline fn inner(r: *Requests) *Session {
+        // zig-audit: acknowledge align_cast
+        // reason: Only Session.requests lends this borrow from the naturally aligned session address.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Recover the original session inside the request-only wrapper, not a wire-supplied pointer.
         return @ptrCast(@alignCast(r));
     }
 
+    /// Borrow the initial display handle tied to this exact session.
     pub inline fn display(r: *Requests) Handle {
         return r.inner().display();
     }
+    /// Reserve an unannounced occurrence for a typed outgoing constructor.
     pub inline fn reserve(r: *Requests, iface: *const Interface, version: u32) RequestError!Handle {
         return r.inner().reserve(iface, version);
     }
+    /// Reserve a child using the exact parent and negotiated interface version.
     pub inline fn reserveChild(r: *Requests, parent: Handle, iface: *const Interface) RequestError!Handle {
         return r.inner().reserveChild(parent, iface);
     }
+    /// Release only this exact still-unannounced client reservation.
     pub inline fn abortReservation(r: *Requests, object: Handle) void {
         r.inner().abortReservation(object);
     }
+    /// Validate and queue a typed request on exact stamped objects.
     pub inline fn requestKnown(r: *Requests, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
         return r.inner().requestKnown(object, iface, opcode, args);
     }
+    /// Observe a live exact object’s negotiated version, or null.
     pub inline fn versionOf(r: *Requests, object: Handle) ?u32 {
         return r.inner().versionOf(object);
     }
+    /// Observe a live exact object’s interface, or null.
     pub inline fn interfaceOf(r: *Requests, object: Handle) ?*const Interface {
         return r.inner().interfaceOf(object);
     }
 };
 
+/// Lend request-only authority while this session remains alive at its original address.
 pub inline fn requests(s: *Session) *Requests {
+    // zig-audit: acknowledge ptr_cast
+    // reason: Lend the original session address as an opaque request-only pointer without exposing its storage.
     return @ptrCast(s);
 }
 
@@ -427,6 +463,7 @@ pub fn reserve(s: *Session, iface: *const Interface, version: u32) RequestError!
     return .{ .id = id, .stamp = stamp };
 }
 
+/// Reserve a child using the exact live parent’s negotiated version.
 pub fn reserveChild(s: *Session, parent: Handle, iface: *const Interface) RequestError!Handle {
     const entry = try s.lookup(parent, null);
     return s.reserve(iface, @min(entry.info.version, iface.version));
@@ -475,6 +512,8 @@ pub fn retireWithLateChild(s: *Session, parent: Handle, comptime iface: *const I
 pub fn retireCallback(s: *Session, object: Handle) error{InvalidObject}!void {
     if (s.failure != null) return error.InvalidObject;
     if (s.lookup(object, &core.callback)) |_| {
+        // zig-audit: acknowledge discard
+        // reason: The live callback has already been resolved exactly; local listener retirement is required whether or not retained events exist.
         _ = s.cancelDeferred(object, &core.callback);
         s.objects.destroy(object.id);
     } else |_| {
@@ -482,16 +521,23 @@ pub fn retireCallback(s: *Session, object: Handle) error{InvalidObject}!void {
     }
 }
 
+/// Observe the negotiated version of the exact live occurrence.
 pub fn versionOf(s: *const Session, object: Handle) ?u32 {
     const entry = s.lookup(object, null) catch return null;
     return entry.info.version;
 }
 
+/// Observe the interface of the exact live occurrence.
 pub fn interfaceOf(s: *const Session, object: Handle) ?*const Interface {
     const entry = s.lookup(object, null) catch return null;
     return entry.interface;
 }
 
+/// Bind or retire consumer listener data for the exact object occurrence and interface.
+// zig-audit: acknowledge anyopaque
+// reason: The consumer owns the callback context; this owner keeps it only for an exact stamped object.
+// zig-audit: acknowledge anyopaque
+// reason: The consumer supplies the matching erased callback, retained without dispatch by this socket-independent owner.
 pub fn setUserData(s: *Session, object: Handle, expected: *const Interface, data: ?*anyopaque, func: ?*const anyopaque) error{InvalidObject}!void {
     if (s.failure != null) return error.InvalidObject;
     const entry = s.lookup(object, expected) catch |err| {
@@ -502,8 +548,12 @@ pub fn setUserData(s: *Session, object: Handle, expected: *const Interface, data
         return err;
     };
     if (func == null or entry.user_fn != null) {
+        // zig-audit: acknowledge discard
+        // reason: The live exact object is already admitted; replacing or removing its listener invalidates any queued occurrences regardless of count.
         _ = s.cancelDeferred(object, expected);
     } else {
+        // zig-audit: acknowledge discard
+        // reason: The exact live object may have no retained events yet; binding its listener is still valid.
         _ = s.bindDeferred(object, expected, data, func);
     }
     entry.user_data = data;
@@ -531,6 +581,10 @@ fn forget(s: *Session, id: ObjectId) void {
 fn fixtureVersion(s: *const Session, id: ObjectId) ?u32 {
     return if (s.objects.getLive(id)) |entry| entry.info.version else null;
 }
+// zig-audit: acknowledge anyopaque
+// reason: The private socketless fixture stores its own test context to witness listener retention.
+// zig-audit: acknowledge anyopaque
+// reason: The paired erased callback is fixture data, never called by the wire session.
 fn fixtureUserData(s: *Session, id: ObjectId, data: ?*anyopaque, func: ?*const anyopaque) error{InvalidObject}!void {
     const entry = s.objects.getLive(id) orelse return error.InvalidObject;
     entry.user_data = data;
@@ -554,9 +608,12 @@ fn request(s: *Session, object: ObjectId, opcode: u16, args: []const Arg) Reques
 
 const RequestResolver = struct {
     session: *Session,
+    /// Borrow a resolved entry for this checked request transaction.
     pub const Ref = *ObjectMap.Entry;
+    /// Native queue publication needs wire values and the admitted child, not a retained reference array.
     pub const needs_refs = false;
 
+    /// Resolve an exact live or reserved stamped occurrence for this checked request.
     pub inline fn resolve(r: RequestResolver, object: Handle, reserved: bool) RequestError!Ref {
         const s = r.session;
         const entry = s.objects.get(object.id) orelse return error.InvalidObject;
@@ -565,11 +622,13 @@ const RequestResolver = struct {
         return entry;
     }
 
+    /// Borrow interface and negotiated version from the resolved entry.
     pub inline fn metadata(_: RequestResolver, entry: Ref) request_admission.Metadata {
         return .{ .interface = entry.interface, .version = entry.info.version };
     }
 };
 
+/// Validate, prepare and publish a typed request before mutating admitted object lifetimes.
 pub inline fn requestKnown(s: *Session, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
     if (s.failure != null) return error.SessionFailed;
     const sig = comptime iface.requests[opcode];
@@ -590,6 +649,8 @@ pub inline fn requestKnown(s: *Session, object: Handle, comptime iface: *const I
     {
         const id = checked.wire_args[0].object;
         const entry = s.objects.getLive(id).?;
+        // zig-audit: acknowledge discard
+        // reason: The queued wl_fixes request retires the exact already-resolved registry; existence of retained events does not alter retirement.
         _ = s.cancelDeferred(.{ .id = id, .stamp = s.stampFor(entry) }, null);
         s.objects.destroy(id);
     }
@@ -626,6 +687,8 @@ inline fn publishRequest(s: *Session, object: ObjectId, opcode: u16, sig: Interf
 
     if (sig.destructor) {
         const entry = s.objects.getLive(object).?;
+        // zig-audit: acknowledge discard
+        // reason: The destructor request has been published; cancel retained callbacks for this exact retiring occurrence even if none exist.
         _ = s.cancelDeferred(.{ .id = object, .stamp = s.stampFor(entry) }, null);
         s.objects.destroy(object);
     }
@@ -642,7 +705,13 @@ pub fn ownsDescriptor(s: *const Session, fd: Fd) bool {
         std.mem.indexOfScalar(Fd, s.discardedFds(), fd) != null;
 }
 
+// zig-audit: acknowledge anyopaque
+// reason: Descriptor preparation supplies the exact session context paired with this custody predicate.
 fn claimedDescriptor(context: *anyopaque, fd: Fd) bool {
+    // zig-audit: acknowledge align_cast
+    // reason: The descriptor operation installation supplies the original naturally aligned Session address.
+    // zig-audit: acknowledge ptr_cast
+    // reason: Only the matching custody callback reconstructs the Session type from that context.
     const s: *Session = @ptrCast(@alignCast(context));
     return s.ownsDescriptor(fd);
 }
@@ -701,10 +770,12 @@ noinline fn reserveRequestSlow(s: *Session, size: usize, fd_count: usize) Reques
     if (fd_count > 0) try bounded.reserve(&s.out_marks, s.gpa, 1, s.limits.outgoing_fds);
 }
 
+/// Observe the unsent byte count without retiring any part of the queue.
 pub fn queuedBytes(s: *const Session) usize {
     return s.out.items.len - s.out_head;
 }
 
+/// Borrowed next send batch; valid until queue mutation or retirement.
 pub const Pending = struct {
     bytes: []const u8,
     /// To be sent with the first of `bytes`, as `SCM_RIGHTS` ancillary data.
@@ -732,8 +803,9 @@ pub fn pending(s: *const Session) Pending {
     return .{ .bytes = s.out.items[s.out_head..end], .fds = live_fds[0..fds] };
 }
 
-/// Retire independent byte and descriptor prefixes. SCM_RIGHTS are sent
-/// with the first positive byte, regardless of a later message boundary.
+/// Retire the exact byte and descriptor prefixes reported by the caller's
+/// successful send. SCM_RIGHTS travel with its first positive byte, regardless
+/// of a later message boundary. Both counts must be within the borrowed batch.
 pub fn consumed(s: *Session, bytes: usize, fds: usize) void {
     std.debug.assert(bytes <= s.queuedBytes() and fds <= s.out_fds.items.len - s.out_fds_head);
     if (s.fd_ops) |ops| {
@@ -776,7 +848,8 @@ pub fn readable(s: *Session, min: usize) bounded.Error![]u8 {
     return s.in.unusedCapacitySlice();
 }
 
-/// `n` bytes were written into what `readable` returned.
+/// Publish exactly the bytes written into the preceding readable borrow;
+/// n must not exceed that returned slice capacity.
 pub fn received(s: *Session, n: usize) void {
     std.debug.assert(n <= s.in.capacity - s.in.items.len);
     s.in.items.len += n;
@@ -809,6 +882,7 @@ pub fn discardedFds(s: *const Session) []const Fd {
     return s.discarded_fds.items;
 }
 
+/// Clear the discarded list only after the caller has retired its exact descriptors.
 pub fn clearDiscardedFds(s: *Session) void {
     s.discarded_fds.clearRetainingCapacity();
 }
@@ -837,6 +911,7 @@ pub fn nextEvent(s: *Session) EventError!?Message {
     return null;
 }
 
+/// One decoded protocol occurrence, either internal housekeeping or a delivered event.
 pub const Frame = union(enum) { internal, message: Message };
 
 /// Consume at most one frame, including protocol housekeeping, so a caller
@@ -953,11 +1028,15 @@ fn decodeFrame(s: *Session) EventError!?Frame {
                     return error.InvalidMessage;
                 for (s.late_children.items, 0..) |policy, index| {
                     if (policy.parent.id != id or policy.parent.stamp != s.stampFor(dead)) continue;
+                    // zig-audit: acknowledge discard
+                    // reason: The exact parent delete_id retires this one in-flight child disposal policy; its copied value is no longer needed.
                     _ = s.late_children.swapRemove(index);
                     break;
                 }
                 s.objects.release(id);
             },
+            // zig-audit: acknowledge unreachable
+            // reason: The bootstrap display event metadata has only error and delete_id; opcode range was checked before this switch.
             else => unreachable,
         }
         s.in_head += header.size;
@@ -1162,7 +1241,9 @@ test "objects the server creates are recorded, even for a zombie" {
 
     // A destructor event kills a server object at once.
     try s.feed(try event(&buf, first, &test_iface, 2, &.{}));
-    _ = (try s.nextEvent()).?;
+    const destroyed = (try s.nextEvent()).?;
+    try testing.expectEqual(first, destroyed.object);
+    try testing.expectEqual(@as(u16, 2), destroyed.opcode);
     try testing.expect(s.objects.getLive(first) == null);
     try testing.expectEqual(ObjectMap.Entry.State.zombie, s.objects.get(first).?.info.state);
 }
@@ -1222,6 +1303,8 @@ test "user data travels with the object and goes when it does" {
     try s.fixtureUserData(obj, &marker, null);
     try s.feed(try event(&buf, obj, &test_iface, 2, &.{}));
     const msg = (try s.nextEvent()).?;
+    // zig-audit: acknowledge anyopaque
+    // reason: The witness compares the exact erased pointer stored by the socketless fixture, without dereferencing it.
     try testing.expectEqual(@as(?*anyopaque, &marker), msg.user_data);
     try testing.expectError(error.InvalidObject, s.fixtureUserData(obj, &marker, null));
 }
@@ -1348,7 +1431,9 @@ test "R4 server object admission refuses growth and poisons session" {
     var buf: [64]u8 = undefined;
     const first: ObjectId = @fromBackingInt(ObjectId.server_start);
     try s.feed(try event(&buf, obj, &test_iface, 1, &.{.{ .new_id = first }}));
-    _ = (try s.nextEvent()).?;
+    const admitted = (try s.nextEvent()).?;
+    try testing.expectEqual(obj, admitted.object);
+    try testing.expectEqual(first, admitted.args[0].new_id);
     try s.feed(try event(&buf, obj, &test_iface, 1, &.{.{ .new_id = @fromBackingInt(ObjectId.server_start + 1) }}));
     try testing.expectError(error.CapacityExceeded, s.nextEvent());
     try testing.expect(s.objects.server.capacity <= 1);
