@@ -76,6 +76,8 @@ const Keymap = struct {
     fn onEvent(k: *Keymap, _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) void {
         switch (event) {
             .keymap => |keymap| {
+                // zig-audit: acknowledge discard
+                // reason: Retire the received keymap descriptor at the end of the listener borrow, including read failure.
                 defer _ = linux.close(keymap.fd);
                 k.size = keymap.size;
                 k.len = linux.read(keymap.fd, &k.contents, k.contents.len);
@@ -88,7 +90,8 @@ const Keymap = struct {
 test "pending batch counts observe request admission and retirement" {
     var p: Pair = try .init();
     defer p.deinit();
-    _ = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
+    const callback = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
+    try testing.expectEqual(@as(protocol.ObjectId, @fromBackingInt(2)), callback.id);
     const queued = p.conn.pendingCounts();
     try testing.expectEqual(@as(usize, 12), queued.bytes);
     try testing.expectEqual(@as(usize, 0), queued.fds);
@@ -112,12 +115,15 @@ test "a file descriptor from the compositor reaches the listener" {
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
     try testing.expectEqual(@as(usize, 6), linux.write(pipe[1], "keymap", 6));
-    _ = linux.close(pipe[1]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[1])));
     try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
     // The client has its own copy now.
-    _ = linux.close(pipe[0]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[0])));
 
-    while (keymap.size == 0) _ = try p.conn.dispatch();
+    while (keymap.size == 0) {
+        const delivered = try p.conn.dispatch();
+        try testing.expectEqual(@as(usize, @intFromBool(keymap.size != 0)), delivered);
+    }
     try testing.expectEqual(@as(u32, 6), keymap.size);
     try testing.expectEqualStrings("keymap", keymap.contents[0..keymap.len]);
 }
@@ -133,17 +139,23 @@ test "a file descriptor from the client reaches the compositor" {
 
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this exact read endpoint until all delivery assertions are complete.
     defer _ = linux.close(pipe[0]);
-    _ = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
+    const pool = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
     try p.conn.flush();
     // Sent, so the client's copy may go.
-    _ = linux.close(pipe[1]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[1])));
 
     var bytes: [16]u8 = undefined;
     var fds: std.ArrayList(Fd) = .empty;
     defer fds.deinit(testing.allocator);
     try p.receive(&bytes, &fds);
+    const words: [4]u32 = @bitCast(bytes);
+    try testing.expectEqualSlices(u32, &.{ @backingInt(shm.id), 16 << 16 | 0, @backingInt(pool.id), 4096 }, &words);
     try testing.expectEqual(@as(usize, 1), fds.items.len);
+    // zig-audit: acknowledge discard
+    // reason: The fixture owns the one descriptor received at the fake compositor end; retire it after the pipe witness.
     defer _ = linux.close(fds.items[0]);
 
     // It is the same pipe: what goes in one end comes out of the other.
@@ -163,10 +175,17 @@ test "more descriptors than one sendmsg carries are all delivered" {
 
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this exact read endpoint until all delivery assertions are complete.
     defer _ = linux.close(pipe[0]);
+    // zig-audit: acknowledge discard
+    // reason: Retire the retained original write endpoint after all queued duplicate or deferred receipt assertions.
     defer _ = linux.close(pipe[1]);
     const count = protocol.wire.max_fds_out + 12;
-    for (0..count) |_| _ = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
+    for (0..count) |i| {
+        const pool = try shm.createPool(p.conn.requests(), .{ .duplicate = pipe[1] }, 4096);
+        try testing.expectEqual(@as(u32, @intCast(4 + i)), @backingInt(pool.id));
+    }
     try p.conn.flush();
 
     var bytes: [16 * count]u8 = undefined;
@@ -174,6 +193,8 @@ test "more descriptors than one sendmsg carries are all delivered" {
     defer fds.deinit(testing.allocator);
     try p.receive(&bytes, &fds);
     defer for (fds.items) |fd| {
+        // zig-audit: acknowledge discard
+        // reason: Close each descriptor transferred to the fake compositor after the multi-descriptor witness.
         _ = linux.close(fd);
     };
     try testing.expectEqual(@as(usize, count), fds.items.len);
@@ -196,7 +217,7 @@ test "a protocol error comes out of dispatch" {
 test "the compositor going away is an error, not a hang" {
     var p: Pair = try .init();
     defer p.deinit();
-    _ = linux.close(p.server);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(p.server)));
     p.server = -1;
     try testing.expectError(error.ConnectionClosed, p.conn.dispatch());
 }
@@ -204,9 +225,10 @@ test "the compositor going away is an error, not a hang" {
 test "sending to a compositor that went away is an error" {
     var p: Pair = try .init();
     defer p.deinit();
-    _ = linux.close(p.server);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(p.server)));
     p.server = -1;
-    _ = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
+    const callback = try (wl.Display{ .id = .display, .stamp = p.conn.requests().display().stamp }).sync(p.conn.requests());
+    try testing.expectEqual(@as(protocol.ObjectId, @fromBackingInt(2)), callback.id);
     try testing.expectError(error.ConnectionClosed, p.conn.flush());
 }
 
@@ -246,8 +268,12 @@ test "connecting finds the socket the environment names" {
 test "R4 constructor consumes descriptor on allocation failure" {
     var sockets: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+    // zig-audit: acknowledge discard
+    // reason: Retire the original peer endpoint, which was never adopted by the tested client.
     defer _ = linux.close(sockets[1]);
     defer if (linux.errno(linux.fcntl(sockets[0], linux.F.GETFD, 0)) != .BADF) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if constructor failure did not retire this exact descriptor.
         _ = linux.close(sockets[0]);
     };
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
@@ -258,14 +284,20 @@ test "R4 constructor consumes descriptor on allocation failure" {
 test "R4 unread received descriptor closes even when no allocation is possible" {
     var sockets: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+    // zig-audit: acknowledge discard
+    // reason: Retire the original peer endpoint, which was never adopted by the tested client.
     defer _ = linux.close(sockets[1]);
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     const fixture = try @import("client").TestOwner.fromFd(failing.allocator(), testing.io, sockets[0]);
     const conn = fixture.conn;
     var pipe_fds: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe_fds, .{ .CLOEXEC = true }));
+    // zig-audit: acknowledge discard
+    // reason: Retire the peer write endpoint retained by the unread descriptor fixture.
     defer _ = linux.close(pipe_fds[1]);
     defer if (linux.errno(linux.fcntl(pipe_fds[0], linux.F.GETFD, 0)) != .BADF) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup applies only while the exact transferred unread descriptor is still open.
         _ = linux.close(pipe_fds[0]);
     };
     try conn.testSession().receivedFd(pipe_fds[0]);
@@ -301,7 +333,7 @@ test "selective dispatch retains unrelated strings and exact terminal callback o
     try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(ordinary.id) }}, &.{});
     try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 71 }}, &.{});
     try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(selected.id) }}, &.{});
-    _ = try p.conn.readSome();
+    try testing.expect(try p.conn.readSome() == .transferred);
     try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
     try testing.expectEqual(@as(?u32, 71), selected_receipt.serial);
     try testing.expectEqual(@as(?u32, null), ordinary_receipt.serial);
@@ -324,7 +356,7 @@ test "retiring a deferred callback cancels it even after server delete_id" {
     try p.send(ordinary.id, &wl.Callback.interface, 0, &.{.{ .uint = 23 }}, &.{});
     try p.send(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(ordinary.id) }}, &.{});
     try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 71 }}, &.{});
-    _ = try p.conn.readSome();
+    try testing.expect(try p.conn.readSome() == .transferred);
     try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
     try p.conn.retireCallback(ordinary);
     const replacement = try display.sync(p.conn.requests());
@@ -349,13 +381,16 @@ test "selected wait preserves deferred keymap descriptor ownership until ordinar
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
     try testing.expectEqual(@as(usize, 6), linux.write(pipe[1], "keymap", 6));
-    _ = linux.close(pipe[1]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[1])));
     try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
-    _ = linux.close(pipe[0]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[0])));
     try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
     while (receipt.serial == null) {
+        // zig-audit: acknowledge discard
+        // reason: The wait can consume partial input or a normal interrupted attempt; the following exact selected receipt governs completion.
         _ = try p.conn.readSome();
-        _ = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+        const delivered = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+        try testing.expectEqual(@as(usize, @intFromBool(receipt.serial != null)), delivered);
     }
     try testing.expectEqual(@as(u32, 0), keymap.size);
     try testing.expectEqual(@as(usize, 1), try p.conn.dispatchPending());
@@ -376,20 +411,25 @@ test "local keyboard retirement closes a deferred keymap descriptor without call
     try p.conn.setListener(selected, &receipt, SelectReceipt.onEvent);
     var pipe: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    // zig-audit: acknowledge discard
+    // reason: Retire the retained original write endpoint after all queued duplicate or deferred receipt assertions.
     defer _ = linux.close(pipe[1]);
     try p.send(keyboard.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = @backingInt(wl.Keyboard.KeymapFormat.xkb_v1) }, .{ .fd = 0 }, .{ .uint = 6 } }, &.{pipe[0]});
-    _ = linux.close(pipe[0]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(pipe[0])));
     try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
     while (receipt.serial == null) {
+        // zig-audit: acknowledge discard
+        // reason: The wait can consume partial input or a normal interrupted attempt; the following exact selected receipt governs completion.
         _ = try p.conn.readSome();
-        _ = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+        const delivered = try p.conn.dispatchSelected(&.{protocol.handle(selected)});
+        try testing.expectEqual(@as(usize, @intFromBool(receipt.serial != null)), delivered);
     }
     var writable: [1]linux.pollfd = .{.{ .fd = pipe[1], .events = linux.POLL.OUT, .revents = 0 }};
-    _ = linux.poll(&writable, 1, 0);
+    try testing.expectEqual(@as(usize, 1), linux.poll(&writable, 1, 0));
     try testing.expect(writable[0].revents & linux.POLL.ERR == 0);
     try keyboard.release(p.conn.requests());
     writable[0].revents = 0;
-    _ = linux.poll(&writable, 1, 0);
+    try testing.expectEqual(@as(usize, 1), linux.poll(&writable, 1, 0));
     try testing.expect(writable[0].revents & linux.POLL.ERR != 0);
     try testing.expectEqual(@as(usize, 0), try p.conn.dispatchPending());
     try testing.expectEqual(@as(u32, 0), keymap.size);
@@ -435,7 +475,7 @@ test "deferred server child introduction retains events arriving before listener
     try p.send(data.id, &wl.DataDevice.interface, 0, &.{.{ .new_id = server_id }}, &.{});
     try p.send(server_id, &wl.DataOffer.interface, 0, &.{.{ .string = "text/plain" }}, &.{});
     try p.send(selected.id, &wl.Callback.interface, 0, &.{.{ .uint = 4 }}, &.{});
-    _ = try p.conn.readSome();
+    try testing.expect(try p.conn.readSome() == .transferred);
     try testing.expectEqual(@as(usize, 1), try p.conn.dispatchSelected(&.{protocol.handle(selected)}));
     try testing.expect(offered.offer == null and !offered.received);
     try testing.expectEqual(@as(usize, 2), try p.conn.dispatchPending());
@@ -454,13 +494,16 @@ test "selective dispatch fails closed when deferred storage budget is exhausted"
     const text: [4000:0]u8 = @splat('x');
     for (0..32) |i| {
         try p.send(registry.id, &wl.Registry.interface, 0, &.{ .{ .uint = @intCast(i + 1) }, .{ .string = &text }, .{ .uint = 1 } }, &.{});
+        // zig-audit: acknowledge discard
+        // reason: Each iteration forwards a prewritten registry event; the selected dispatch receipt or exact capacity refusal determines progress.
         _ = try p.conn.readSome();
-        _ = p.conn.dispatchSelected(&.{protocol.handle(selected)}) catch |err| {
+        const delivered = p.conn.dispatchSelected(&.{protocol.handle(selected)}) catch |err| {
             try testing.expectEqual(error.CapacityExceeded, err);
             try testing.expectEqual(@as(usize, 0), globals.names.items.len);
             try testing.expectError(error.ConnectionFailed, p.conn.dispatchPending());
             return;
         };
+        try testing.expectEqual(@as(usize, 0), delivered);
     }
     return error.DeferredCapacityNotEnforced;
 }

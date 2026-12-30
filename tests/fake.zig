@@ -26,11 +26,13 @@ pub const Request = struct {
     words: []const u32,
 };
 
+/// Both stable fixture endpoints: the actual client owner and the test-owned peer socket.
 pub const Pair = struct {
     conn: *Connection,
     owner: *@import("client").TestOwner,
     server: Fd,
 
+    /// Create the socketpair fixture with ordinary session limits.
     pub fn init() !Pair {
         return initWithLimits(.{});
     }
@@ -39,13 +41,18 @@ pub const Pair = struct {
     pub fn initWithLimits(limits: protocol.Session.Limits) !Pair {
         var fds: [2]i32 = undefined;
         try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+        // zig-audit: acknowledge discard
+        // reason: If client fixture admission fails, the fake peer socket is still fixture-owned and must retire once.
         errdefer _ = linux.close(fds[1]);
         const owner = try @import("client").TestOwner.fromFdWithLimits(testing.allocator, testing.io, fds[0], limits);
         return .{ .conn = owner.conn, .owner = owner, .server = fds[1] };
     }
 
+    /// Retire the actual client owner and any remaining fake peer endpoint.
     pub fn deinit(p: *Pair) void {
         p.owner.deinit();
+        // zig-audit: acknowledge discard
+        // reason: The fixture retires the retained fake compositor endpoint unless the test already consumed it.
         if (p.server >= 0) _ = linux.close(p.server);
     }
 
@@ -56,6 +63,8 @@ pub const Pair = struct {
         protocol.wire.encode(buf[0..size], object, opcode, args);
 
         var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        // zig-audit: acknowledge ptr_cast
+        // reason: Construct the Linux ancillary record in the explicitly aligned local send buffer.
         const header: *linux.cmsghdr = @ptrCast(&control);
         header.* = .{ .len = @sizeOf(linux.cmsghdr) + fds.len * @sizeOf(Fd), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
         @memcpy(control[@sizeOf(linux.cmsghdr)..][0 .. fds.len * @sizeOf(Fd)], std.mem.sliceAsBytes(fds));
@@ -93,8 +102,14 @@ pub const Pair = struct {
             if (rc == 0) return error.EndOfStream;
             got += rc;
             if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
+                // zig-audit: acknowledge ptr_cast
+                // reason: The fake peer reads the populated Linux ancillary header from its explicitly aligned receive buffer.
                 const header: *const linux.cmsghdr = @ptrCast(&control);
                 const n = (header.len - @sizeOf(linux.cmsghdr)) / @sizeOf(Fd);
+                // zig-audit: acknowledge align_cast
+                // reason: The receive buffer is cmsghdr-aligned and the Linux header size aligns the following descriptor array.
+                // zig-audit: acknowledge ptr_cast
+                // reason: The fixture views the kernel-supplied SCM_RIGHTS payload as descriptor words for this exact receive.
                 const data: [*]const Fd = @ptrCast(@alignCast(control[@sizeOf(linux.cmsghdr)..].ptr));
                 try fds.appendSlice(testing.allocator, data[0..n]);
             }
@@ -143,10 +158,18 @@ pub const Pair = struct {
             if (linux.errno(rc) != .SUCCESS or rc == 0) break;
             try bytes.appendSlice(testing.allocator, buf[0..rc]);
             if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
+                // zig-audit: acknowledge ptr_cast
+                // reason: The fake peer reads the populated Linux ancillary header from its explicitly aligned receive buffer.
                 const header: *const linux.cmsghdr = @ptrCast(&control);
                 const n = (header.len - @sizeOf(linux.cmsghdr)) / @sizeOf(Fd);
+                // zig-audit: acknowledge align_cast
+                // reason: The receive buffer is cmsghdr-aligned and the Linux header size aligns the following descriptor array.
+                // zig-audit: acknowledge ptr_cast
+                // reason: The fixture views the kernel-supplied SCM_RIGHTS payload as descriptor words for this exact receive.
                 const data: [*]const Fd = @ptrCast(@alignCast(control[@sizeOf(linux.cmsghdr)..].ptr));
                 for (data[0..n]) |fd| {
+                    // zig-audit: acknowledge discard
+                    // reason: The request collector transfers received descriptors to the optional caller list or retires them here.
                     if (fds) |list| try list.append(testing.allocator, fd) else _ = linux.close(fd);
                 }
             }
@@ -167,6 +190,7 @@ pub const Pair = struct {
     }
 };
 
+/// Release every copied request payload and the owned request list.
 pub fn freeRequests(list: []const Request) void {
     for (list) |r| testing.allocator.free(r.words);
     testing.allocator.free(list);
