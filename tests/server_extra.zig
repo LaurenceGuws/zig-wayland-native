@@ -36,14 +36,7 @@ const Trace = struct {
     }
 };
 
-fn pump(peer: *server.Peer, conn: *client.Connection) !void {
-    try conn.flush();
-    for (0..16) |_| {
-        try peer.turn();
-        _ = try conn.readSome();
-        _ = try conn.dispatchPending();
-    }
-}
+const pump = @import("server_fixture.zig").pump;
 
 test "consumer bindings identify actual core and extension resources on one peer" {
     var sequence: server.DisplaySequence = .{};
@@ -167,12 +160,24 @@ test "revoked global bind and peer-close notification precede actual resource re
         disconnected_before_resources: bool = false,
         retired_after_close: bool = false,
 
+        // zig-audit: acknowledge anyopaque
+        // reason: The test installs this exact policy context with its paired visibility callback.
         fn filter(_: *const server.Peer, _: u32, iface: *const protocol.Interface, raw: *anyopaque) bool {
+            // zig-audit: acknowledge align_cast
+            // reason: The visibility policy installation lends the naturally aligned original concrete fixture pointer.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore only the concrete type of the exact visibility policy context paired at installation.
             const self: *@This() = @ptrCast(@alignCast(raw));
             return iface != &Dmabuf.interface or self.visible;
         }
 
+        // zig-audit: acknowledge anyopaque
+        // reason: The test installs this exact policy context with the peer close callback.
         fn onClose(peer: *server.Peer, raw: *anyopaque) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The visibility policy installation lends the naturally aligned original concrete fixture pointer.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore only the concrete type of the exact visibility policy context paired at installation.
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.closes += 1;
             self.disconnected_before_resources = !peer.connected() and self.bindings == 1;
@@ -209,9 +214,11 @@ test "revoked global bind and peer-close notification precede actual resource re
     var trace: Trace = .{};
     try conn.setListener(registry, &trace, Trace.registry);
     try pump(&peer, conn);
-    _ = try registry.bind(s, trace.name, Dmabuf, 2);
+    const admitted = try registry.bind(s, trace.name, Dmabuf, 2);
     try pump(&peer, conn);
     try std.testing.expectEqual(@as(usize, 1), policy.bindings);
+    try std.testing.expectEqual(&Dmabuf.interface, peer.resource(admitted.id).?.interface);
+    try std.testing.expectEqual(@as(u32, 2), peer.resource(admitted.id).?.version);
     policy.visible = false;
     const later = try display.getRegistry(s);
     var later_trace: Trace = .{};
@@ -220,11 +227,13 @@ test "revoked global bind and peer-close notification precede actual resource re
     try std.testing.expectEqual(@as(u32, 0), later_trace.name);
     // The client legitimately remembers its original advertisement, but the
     // display has withdrawn authorization in the meantime.
+    // zig-audit: acknowledge discard
+    // reason: After withdrawal, this preexisting bind witness expects a terminal refusal and no additional bound resource; the client reservation is not used again.
     _ = try registry.bind(s, trace.name, Dmabuf, 2);
     try conn.flush();
     try peer.turn();
     try peer.turn();
-    _ = try conn.readSome();
+    try std.testing.expect(try conn.readSome() == .transferred);
     try std.testing.expectError(error.ProtocolError, conn.dispatchPending());
     try std.testing.expectEqual(@as(usize, 1), policy.bindings);
     try std.testing.expectEqual(@as(usize, 1), policy.closes);
@@ -234,7 +243,13 @@ test "revoked global bind and peer-close notification precede actual resource re
 test "deferred transport failure fences authority before retiring caller-owned state" {
     const Observer = struct {
         closes: usize = 0,
+        // zig-audit: acknowledge anyopaque
+        // reason: The test close observer receives the original Observer context supplied at installation.
         fn close(peer: *server.Peer, raw: *anyopaque) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The peer close observer installation lends the naturally aligned original concrete fixture pointer.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore only the concrete type of the exact peer close observer context paired at installation.
             const self: *@This() = @ptrCast(@alignCast(raw));
             std.debug.assert(!peer.connected());
             self.closes += 1;
@@ -243,6 +258,8 @@ test "deferred transport failure fences authority before retiring caller-owned s
     var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
@@ -262,7 +279,13 @@ test "deferred transport failure fences authority before retiring caller-owned s
 test "exact native admission fault observes real no-memory and disconnects only its peer" {
     const Observation = struct {
         called: bool = false,
+        // zig-audit: acknowledge anyopaque
+        // reason: The private no-memory callback receives the original Observation context supplied by the fixture.
         fn notify(peer: *server.Peer, context: *anyopaque) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The no-memory observer installation lends the naturally aligned original concrete fixture pointer.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore only the concrete type of the exact no-memory observer context paired at installation.
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(peer.connected());
             self.called = true;
@@ -271,6 +294,8 @@ test "exact native admission fault observes real no-memory and disconnects only 
     var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
@@ -291,7 +316,13 @@ test "native transport trace records queued done before exact retirement and del
     const Observer = struct {
         sequence: [3]u8 = .{ 0, 0, 0 },
         count: usize = 0,
+        // zig-audit: acknowledge anyopaque
+        // reason: The private transport trace receives the original Observer context supplied at installation.
         fn trace(_: *server.Peer, raw: *anyopaque, value: server.Trace) void {
+            // zig-audit: acknowledge align_cast
+            // reason: The transport trace observer installation lends the naturally aligned original concrete fixture pointer.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restore only the concrete type of the exact transport trace observer context paired at installation.
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.count >= self.sequence.len) return;
             switch (value) {
@@ -309,6 +340,8 @@ test "native transport trace records queued done before exact retirement and del
     var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();

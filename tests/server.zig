@@ -49,14 +49,7 @@ const Trace = struct {
     }
 };
 
-fn pump(peer: *server.Peer, conn: *Connection) !void {
-    try conn.flush();
-    for (0..16) |_| {
-        try peer.turn();
-        _ = try conn.readSome();
-        _ = try conn.dispatchPending();
-    }
-}
+const pump = Fixture.pump;
 
 test "actual typed client registry bind sync destruction and callback ID reuse" {
     var sequence: server.DisplaySequence = .{};
@@ -163,11 +156,13 @@ test "independent peers and explicit registry/global error" {
     try ca.conn.setListener(first_sync, &trace, Trace.sync);
     try pump(&pa, ca.conn);
     try equal(@as(u32, 1), trace.callback);
+    // zig-audit: acknowledge discard
+    // reason: The existing unknown-global witness checks the terminal protocol receipt, not a live newly reserved client handle.
     _ = try registry.bind(sa, trace.name + 1, wl.Fixes, 1);
     try ca.conn.flush();
     try pa.turn();
     try pa.turn();
-    _ = try ca.conn.readSome();
+    try expect(try ca.conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, ca.conn.dispatchPending());
     const fault = ca.conn.protocolError().?;
     try equal(registry.id, fault.object);
@@ -191,6 +186,8 @@ test "fragmented ordinary sync and disconnect" {
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
     defer if (fds[0] >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fds[0]);
     };
     var message: [12]u8 = undefined;
@@ -206,8 +203,9 @@ test "fragmented ordinary sync and disconnect" {
     try equal(events.len, linux.recvfrom(fds[0], &events, events.len, linux.MSG.DONTWAIT, null, null));
     try equal(@as(protocol.ObjectId, @fromBackingInt(@intCast(2))), protocol.wire.Header.decode(events[0..8]).object);
     try equal(protocol.ObjectId.display, protocol.wire.Header.decode(events[12..20]).object);
-    _ = linux.close(fds[0]);
+    const close_status = linux.errno(linux.close(fds[0]));
     fds[0] = -1;
+    try equal(linux.E.SUCCESS, close_status);
     try testing.expectError(error.ConnectionClosed, peer.turn());
     try equal(@as(i32, -1), peer.fd);
 }
@@ -217,6 +215,8 @@ test "ordinary invalid header size terminates only that peer" {
     var fds = try pair();
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var message: [8]u8 = undefined;
     (protocol.wire.Header{ .object = .display, .opcode = 0, .size = 4 }).encode(&message);
@@ -233,6 +233,8 @@ test "ordinary invalid header size terminates only that peer" {
 
 fn sendRight(fd: i32, bytes: []const u8, right: i32) !void {
     var control: [std.mem.alignForward(usize, @sizeOf(linux.cmsghdr) + @sizeOf(i32), @alignOf(linux.cmsghdr))]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    // zig-audit: acknowledge ptr_cast
+    // reason: Construct the actual Linux rights header in the explicitly aligned local fixture control buffer.
     const header: *linux.cmsghdr = @ptrCast(&control);
     header.* = .{ .len = @sizeOf(linux.cmsghdr) + @sizeOf(i32), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
     @memcpy(control[@sizeOf(linux.cmsghdr)..][0..@sizeOf(i32)], std.mem.asBytes(&right));
@@ -246,18 +248,25 @@ test "unsupported SCM_RIGHTS receipt closes exact transferred descriptor" {
     var fds = try pair();
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var pipe: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    // zig-audit: acknowledge discard
+    // reason: Retire the test-retained read endpoint after checking exact peer descriptor transfer or retirement.
     defer _ = linux.close(pipe[0]);
     defer if (pipe[1] >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(pipe[1]);
     };
     var msg_bytes: [12]u8 = undefined;
     protocol.wire.encode(&msg_bytes, .display, 0, &.{.{ .new_id = @fromBackingInt(@intCast(2)) }});
     try sendRight(fds[0], &msg_bytes, pipe[1]);
-    _ = linux.close(pipe[1]);
+    const close_status = linux.errno(linux.close(pipe[1]));
     pipe[1] = -1;
+    try equal(linux.E.SUCCESS, close_status);
     var byte: [1]u8 = undefined;
     // A queued transferred write endpoint prevents EOF until received/closed.
     try equal(linux.E.AGAIN, linux.errno(linux.read(pipe[0], &byte, 1)));
@@ -273,6 +282,8 @@ test "duplicate live registry ID is refused before replacement" {
     var fds = try pair();
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     // Two ordinary registry requests for the same still-live object.
     var request: [12]u8 = undefined;
@@ -303,6 +314,8 @@ fn backing(size: usize) !i32 {
     const rc = linux.memfd_create("private-shm-pool-test", linux.MFD.CLOEXEC);
     if (linux.errno(rc) != .SUCCESS) return error.Memfd;
     const fd: i32 = @intCast(rc);
+    // zig-audit: acknowledge discard
+    // reason: The local backing was created but its size setup failed before transfer; retire it once.
     errdefer _ = linux.close(fd);
     try equal(@as(usize, 0), linux.ftruncate(fd, @intCast(size)));
     return fd;
@@ -370,9 +383,13 @@ test "typed pool accepts duplicate and move in order, resizes, retires and disco
     const conn = owner.?.conn;
     const shm = try shmBind(peer, conn);
     const original = try backing(8192);
+    // zig-audit: acknowledge discard
+    // reason: The original backing remains fixture-owned while requests duplicate it; retire that original once after the scenario.
     defer _ = linux.close(original);
     var transferred = try backing(4096);
     defer if (transferred >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(transferred);
     };
     const s = conn.requests();
@@ -434,8 +451,12 @@ test "non-regular backing is refused and transferred pipe endpoint closes" {
     const shm = try shmBind(peer, conn);
     var pipe: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    // zig-audit: acknowledge discard
+    // reason: Retire the test-retained read endpoint after checking exact peer descriptor transfer or retirement.
     defer _ = linux.close(pipe[0]);
     defer if (pipe[1] >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(pipe[1]);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &pipe[1] }, 4096);
@@ -447,7 +468,7 @@ test "non-regular backing is refused and transferred pipe endpoint closes" {
     try equal(@as(usize, 0), linux.read(pipe[0], &byte, 1));
     try equal(@as(?usize, null), fixture.poolSize(pool.id));
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(shm.id, conn.protocolError().?.object);
     try equal(@as(u32, 2), conn.protocolError().?.code);
@@ -465,6 +486,8 @@ test "undersized pool backing refuses actual typed request" {
     const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 8192);
@@ -474,7 +497,7 @@ test "undersized pool backing refuses actual typed request" {
     try equal(@as(?usize, null), fixture.poolSize(pool.id));
     try equal(@as(usize, 0), peer.incoming_fd_count);
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
 }
@@ -485,6 +508,8 @@ test "fragmented pool request retains queued FD until complete request" {
     try fixture.open(&fds[1]);
     defer fixture.close();
     const peer = &fixture.peer;
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var request: [128]u8 = undefined;
     const registry: protocol.ObjectId = @fromBackingInt(@intCast(2));
@@ -507,14 +532,17 @@ test "fragmented pool request retains queued FD until complete request" {
 
     var original = try backing(4096);
     defer if (original >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(original);
     };
     const pool_args: []const protocol.Arg = &.{ .{ .new_id = pool }, .{ .fd = original }, .{ .int = 4096 } };
     const pool_size = try protocol.wire.encodedSize(wl.Shm.interface.requests[0].args, pool_args);
     protocol.wire.encode(request[0..pool_size], shm, 0, pool_args);
     try sendRight(fds[0], request[0..5], original);
-    _ = linux.close(original);
+    const close_status = linux.errno(linux.close(original));
     original = -1;
+    try equal(linux.E.SUCCESS, close_status);
     try peer.turn();
     try equal(@as(usize, 1), peer.incoming_fd_count);
     try equal(@as(?usize, null), fixture.poolSize(pool));
@@ -537,18 +565,25 @@ test "malformed fragmented request closes queued descriptor before fatal reply" 
     try fixture.open(&fds[1]);
     defer fixture.close();
     const peer = &fixture.peer;
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     var pipe: [2]i32 = undefined;
     try equal(@as(usize, 0), linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    // zig-audit: acknowledge discard
+    // reason: Retire the test-retained read endpoint after checking exact peer descriptor transfer or retirement.
     defer _ = linux.close(pipe[0]);
     defer if (pipe[1] >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(pipe[1]);
     };
     var message: [8]u8 = undefined;
     (protocol.wire.Header{ .object = .display, .opcode = 0, .size = 4 }).encode(&message);
     try sendRight(fds[0], message[0..5], pipe[1]);
-    _ = linux.close(pipe[1]);
+    const close_status = linux.errno(linux.close(pipe[1]));
     pipe[1] = -1;
+    try equal(linux.E.SUCCESS, close_status);
     try peer.turn();
     try equal(@as(usize, 1), peer.incoming_fd_count);
     var byte: [1]u8 = undefined;
@@ -573,6 +608,8 @@ test "pool capacity refusal retires every exact existing pool" {
     const conn = owner.conn;
     const shm = try shmBind(peer, conn);
     const original = try backing(4096);
+    // zig-audit: acknowledge discard
+    // reason: The original backing remains fixture-owned while requests duplicate it; retire that original once after the scenario.
     defer _ = linux.close(original);
     var pools: [Fixture.pool_limit]wl.ShmPool = undefined;
     for (&pools) |*pool| pool.* = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
@@ -590,7 +627,7 @@ test "pool capacity refusal retires every exact existing pool" {
     try equal(@as(usize, 0), peer.incoming_fd_count);
     try peer.turn();
     for (witnesses) |witness| try witness.retired();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
     try equal(linux.E.SUCCESS, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
@@ -613,6 +650,8 @@ test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and
     const shm = try shmBind(peer, conn);
     const s = conn.requests();
     const original = try backing(8192);
+    // zig-audit: acknowledge discard
+    // reason: The original backing remains fixture-owned while requests duplicate it; retire that original once after the scenario.
     defer _ = linux.close(original);
     const marker_a = [_]u8{ 0x12, 0x34, 0x56, 0x78 };
     const marker_b = [_]u8{ 0x87, 0x65, 0x43, 0x21 };
@@ -652,6 +691,8 @@ test "typed ARGB and XRGB retain exact backing through growth, pool ID reuse and
 
     var fresh_fd = try backing(4096);
     defer if (fresh_fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fresh_fd);
     };
     const replacement = try shm.createPool(s, .{ .move = &fresh_fd }, 4096);
@@ -700,6 +741,8 @@ fn invalidBuffer(kind: InvalidBuffer) !void {
     const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 4096);
@@ -713,7 +756,7 @@ fn invalidBuffer(kind: InvalidBuffer) !void {
     try testing.expectError(error.MissingBuffer, bufferIndex(&fixture, buffer.id));
     try peer.turn();
     try witness.retired();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(pool.id, conn.protocolError().?.object);
     try equal(@as(u32, if (kind == .format) 0 else 1), conn.protocolError().?.code);
@@ -746,6 +789,8 @@ test "actual bounded buffer count refuses excess and retires one shared backing"
     const shm = try shmBind(peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(conn.requests(), .{ .move = &fd }, 4096);
@@ -762,7 +807,7 @@ test "actual bounded buffer count refuses excess and retires one shared backing"
     try testing.expectError(error.MissingBuffer, bufferIndex(&fixture, refused.id));
     try peer.turn();
     try witness.retired();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
 }
@@ -778,12 +823,16 @@ test "detached buffer-owned backings still consume the exact backing limit" {
     const conn = owner.conn;
     const shm = try shmBind(peer, conn);
     const original = try backing(4096);
+    // zig-audit: acknowledge discard
+    // reason: The original backing remains fixture-owned while requests duplicate it; retire that original once after the scenario.
     defer _ = linux.close(original);
     var witnesses: [Fixture.pool_limit]PoolWitness = undefined;
     for (&witnesses) |*witness| {
         const pool = try shm.createPool(conn.requests(), .{ .duplicate = original }, 4096);
-        _ = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
+        const buffer = try pool.createBuffer(conn.requests(), 0, 8, 8, 32, .argb8888);
         try pump(peer, conn);
+        const buffer_slot = try bufferIndex(&fixture, buffer.id);
+        try equal(pool.id, fixture.pools[fixture.buffers[buffer_slot].?.backing].?.id.?);
         witness.* = try PoolWitness.get(&fixture, pool.id);
         try pool.destroy(conn.requests());
         try pump(peer, conn);
@@ -797,7 +846,7 @@ test "detached buffer-owned backings still consume the exact backing limit" {
     try equal(@as(?usize, null), fixture.poolSize(refused.id));
     try peer.turn();
     for (witnesses) |witness| try witness.retired();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
 }
@@ -843,6 +892,8 @@ test "actual attach is pending until commit, replacement and detach release only
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     const pool = try shm.createPool(s, .{ .move = &fd }, 4096);
@@ -954,10 +1005,14 @@ test "destroyed committed buffer retains exact backing through numeric ID reuse"
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     var next_fd = try backing(4096);
     defer if (next_fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(next_fd);
     };
     const old_pool = try shm.createPool(s, .{ .move = &fd }, 4096);
@@ -1022,10 +1077,14 @@ test "destroyed pending buffer selects detach only at next commit" {
     const s = conn.requests();
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     var other_fd = try backing(4096);
     defer if (other_fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(other_fd);
     };
     const pool = try shm.createPool(s, .{ .move = &fd }, 4096);
@@ -1076,14 +1135,14 @@ test "private surface limit refuses before creating excess resource" {
     var surfaces: [Fixture.surface_limit]wl.Surface = undefined;
     for (&surfaces) |*surface| surface.* = try compositor.createSurface(s);
     try pump(peer, conn);
-    for (surfaces) |surface| _ = try surfaceIndex(&fixture, surface.id);
+    for (surfaces, 0..) |surface, index| try equal(index, try surfaceIndex(&fixture, surface.id));
     const excess = try compositor.createSurface(s);
     try conn.flush();
     try peer.turn();
     try expect(peer.terminal);
     try testing.expectError(error.MissingSurface, surfaceIndex(&fixture, excess.id));
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(u32, 2), conn.protocolError().?.code);
 }
@@ -1106,7 +1165,7 @@ test "private surface does not fabricate frame callback delivery" {
     try peer.turn();
     try expect(peer.terminal);
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(protocol.ObjectId.display, conn.protocolError().?.object);
     try equal(@as(u32, 1), conn.protocolError().?.code);
@@ -1272,6 +1331,8 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
         fn keymap(t: *@This(), _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) !void {
             switch (event) {
                 .keymap => |map| {
+                    // zig-audit: acknowledge discard
+                    // reason: Retire the actual keymap event descriptor transferred to the test listener after its read.
                     defer _ = linux.close(map.fd);
                     try equal(wl.Keyboard.KeymapFormat.xkb_v1, map.format);
                     try equal(@as(u32, 6), map.size);
@@ -1305,6 +1366,8 @@ test "caller-owned keyboard event transfers duplicate and move descriptors once"
     try pump(&peer, conn);
     var fd = try backing(4096);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fd);
     };
     try equal(@as(usize, 6), linux.pwrite(fd, "keymap", 6, 0));
@@ -1375,6 +1438,8 @@ test "caller-owned request handler can take only its current descriptor" {
             try testing.expectEqualStrings("owned", &bytes);
             if (t.requests == 0) {
                 const taken = try peer.takeFd(create.fd);
+                // zig-audit: acknowledge discard
+                // reason: The typed test handler took this exact request descriptor; retire it once after ownership assertions.
                 defer _ = linux.close(taken);
                 try equal(create.fd, taken);
                 try testing.expectError(error.InvalidDescriptor, peer.takeFd(create.fd));
@@ -1415,6 +1480,8 @@ test "caller-owned request handler can take only its current descriptor" {
     try pump(&peer, conn);
     const shm = try registry.bind(s, trace.name, wl.Shm, 1);
     const original = try backing(4096);
+    // zig-audit: acknowledge discard
+    // reason: The original backing remains fixture-owned while requests duplicate it; retire that original once after the scenario.
     defer _ = linux.close(original);
     try equal(@as(usize, 5), linux.pwrite(original, "owned", 5, 0));
     for (0..2) |_| {
@@ -1427,6 +1494,8 @@ test "caller-owned request handler can take only its current descriptor" {
         try pump(&peer, conn);
     }
     try equal(@as(usize, 2), trace.requests);
+    // zig-audit: acknowledge discard
+    // reason: The third existing request intentionally triggers deferred peer close before a pool can be published; exact descriptor and request receipts are checked below.
     _ = try shm.createPool(s, .{ .duplicate = original }, 4096);
     try conn.flush();
     try peer.turn();
@@ -1603,6 +1672,8 @@ test "actual pathname listener drives buffered requests and an independent peer 
     const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/wayland-test", .{tmp.sub_path});
     defer testing.allocator.free(path);
     var listener = try server.Listener.open(path, 4);
+    // zig-audit: acknowledge empty_catch
+    // reason: The test explicitly checks listener close or replacement refusal on its normal path; fallback cleanup must not obscure an earlier failing assertion.
     defer listener.close() catch {};
     try testing.expectError(error.AddressInUse, server.Listener.open(path, 4));
     try equal(@as(?i32, null), try listener.accept());
@@ -1644,13 +1715,22 @@ test "actual pathname listener drives buffered requests and an independent peer 
     const peers = [_]*server.Peer{ &peer_a, &peer_b };
     for (0..16) |_| {
         var ready = [_]linux.pollfd{ try peer_a.pollInterest(), try peer_b.pollInterest() };
-        _ = linux.poll(&ready, ready.len, 0);
+        const poll_status = linux.errno(linux.poll(&ready, ready.len, 0));
+        try expect(poll_status == .SUCCESS or poll_status == .INTR);
         for (ready, peers) |item, peer| {
             if (item.revents != 0) try peer.turn();
         }
+        // zig-audit: acknowledge discard
+        // reason: The readiness-driven private fixture may consume partial or no data on a turn; exact per-peer callback totals determine completion.
         _ = try a.conn.readSome();
+        // zig-audit: acknowledge discard
+        // reason: The two-peer readiness test observes exact per-peer sync callback totals; per-turn event counts may vary.
         _ = try a.conn.dispatchPending();
+        // zig-audit: acknowledge discard
+        // reason: The readiness-driven private fixture may consume partial or no data on a turn; exact per-peer callback totals determine completion.
         _ = try b.conn.readSome();
+        // zig-audit: acknowledge discard
+        // reason: The two-peer readiness test observes exact per-peer sync callback totals; per-turn event counts may vary.
         _ = try b.conn.dispatchPending();
         if (trace_a.done == 2 and trace_b.done == 1) break;
     }
@@ -1670,6 +1750,8 @@ test "actual pathname listener drives buffered requests and an independent peer 
         try equal(linux.E.SUCCESS, linux.errno(rc));
     }
     try expect(blocked);
+    // zig-audit: acknowledge discard
+    // reason: This private peer is deliberately stalled; the independent peer callback and retained pending output are the actual receipts.
     _ = try da.sync(sa);
     try a.conn.flush();
     try peer_a.turn();
@@ -1679,11 +1761,16 @@ test "actual pathname listener drives buffered requests and an independent peer 
     try b.conn.flush();
     for (0..16) |_| {
         var ready = [_]linux.pollfd{ try peer_a.pollInterest(), try peer_b.pollInterest() };
-        _ = linux.poll(&ready, ready.len, 0);
+        const poll_status = linux.errno(linux.poll(&ready, ready.len, 0));
+        try expect(poll_status == .SUCCESS or poll_status == .INTR);
         for (ready, peers) |item, peer| {
             if (item.revents != 0) try peer.turn();
         }
+        // zig-audit: acknowledge discard
+        // reason: The readiness-driven private fixture may consume partial or no data on a turn; exact per-peer callback totals determine completion.
         _ = try b.conn.readSome();
+        // zig-audit: acknowledge discard
+        // reason: The two-peer readiness test observes exact per-peer sync callback totals; per-turn event counts may vary.
         _ = try b.conn.dispatchPending();
         if (trace_b.done == 2) break;
     }
@@ -1699,6 +1786,8 @@ test "local listener never removes a replaced pathname" {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/wayland-test", .{tmp.sub_path}, 0);
     defer testing.allocator.free(path);
     var listener = try server.Listener.open(path, 4);
+    // zig-audit: acknowledge empty_catch
+    // reason: The test explicitly checks listener close or replacement refusal on its normal path; fallback cleanup must not obscure an earlier failing assertion.
     defer listener.close() catch {};
     try equal(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, path, 0));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "wayland-test", .data = "not this socket" });
@@ -1725,7 +1814,11 @@ test "real client grows admitted resources past the prototype bound without eage
     try conn.flush();
     for (0..400) |_| {
         try peer.turn();
+        // zig-audit: acknowledge discard
+        // reason: The bounded growing-registry fixture may receive partial data on any turn; final exact admitted registry inventory determines completion.
         _ = try conn.readSome();
+        // zig-audit: acknowledge discard
+        // reason: The bounded growing-registry fixture checks exact resource existence and ordered stamps, not per-turn event counts.
         _ = try conn.dispatchPending();
         if (peer.resource(registries[registries.len - 1].id) != null and !peer.writable()) break;
     }
@@ -1745,8 +1838,12 @@ test "real client grows admitted resources past the prototype bound without eage
 test "explicit admission bound and allocator failure preserve exact descriptor ownership" {
     var sequence: server.DisplaySequence = .{};
     var fds = try pair();
+    // zig-audit: acknowledge discard
+    // reason: The fixture retains this raw peer endpoint, never adopted by the tested server; close it once on exit.
     defer _ = linux.close(fds[0]);
     defer if (fds[1] >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Fallback cleanup runs only if this exact fixture descriptor was not already moved or explicitly retired.
         _ = linux.close(fds[1]);
     };
     const original = fds[1];
@@ -1771,6 +1868,8 @@ test "explicit admission bound and allocator failure preserve exact descriptor o
     try equal(linux.E.BADF, linux.errno(linux.fcntl(original, linux.F.GETFD, 0)));
 
     var bounded_fds = try pair();
+    // zig-audit: acknowledge discard
+    // reason: The bounded admission witness retains its raw sending endpoint until the peer refusal completes.
     defer _ = linux.close(bounded_fds[0]);
     var bounded_peer = try server.Peer.adopt(&bounded_fds[1], testing.allocator, &sequence, .{ .client_objects = 32 });
     defer bounded_peer.close();
@@ -1824,7 +1923,7 @@ test "real wrong-interface request is refused before its role handler" {
     try write(fds[0], &bytes);
     try peer.turn();
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(@as(usize, 0), probe.calls);
     try equal(@as(u32, 0), conn.protocolError().?.code);
@@ -1864,7 +1963,7 @@ test "unsupported negotiated core request reports exact display invalid_method" 
     try write(fds[0], &bytes);
     try peer.turn();
     try peer.turn();
-    _ = try conn.readSome();
+    try expect(try conn.readSome() == .transferred);
     try testing.expectError(error.ProtocolError, conn.dispatchPending());
     try equal(protocol.ObjectId.display, conn.protocolError().?.object);
     try equal(@as(u32, 1), conn.protocolError().?.code);
@@ -1910,6 +2009,8 @@ test "surface retirement fences requests and orders exact pointer leave before d
             std.debug.assert(peer.resource(id) == null);
             const handle: protocol.Handle = .{ .id = id, .stamp = resource.stamp };
             const surface = peer.resolveEventTarget(handle, wl.Surface).?;
+            // zig-audit: acknowledge catch_unreachable
+            // reason: In this private fixture the pointer and retiring surface occurrence are already admitted and the ordinary output budget is available; missing leave is a test invariant failure.
             self.pointer.?.sendLeave(peer, 7, surface) catch unreachable;
             self.retired = true;
         }

@@ -9,10 +9,27 @@ const Fd = protocol.Fd;
 const Id = protocol.ObjectId;
 const Fixture = @This();
 
+/// Advance the ordinary private peer and typed client for the existing
+/// bounded 16-turn fixture budget. Actual receipts belong to each caller.
+pub fn pump(peer: *server.Peer, conn: *@import("client").Connection) !void {
+    try conn.flush();
+    for (0..16) |_| {
+        try peer.turn();
+        // zig-audit: acknowledge discard
+        // reason: Each turn may legitimately be idle, interrupted or partially received; scenario receipts determine success.
+        _ = try conn.readSome();
+        // zig-audit: acknowledge discard
+        // reason: A turn may deliver zero or multiple events; each caller checks its own exact listener or resource receipt.
+        _ = try conn.dispatchPending();
+    }
+}
+
 /// Private SHM backing admission, not a renderer. Slots retain independent
 /// wire-pool and buffer references until their final owning resource retires.
 pub const pool_limit = 8;
+/// Maximum mapping extent admitted by this private SHM fixture.
 pub const pool_max_bytes = 16 * 1024 * 1024;
+/// Maximum retained buffer slots in the private backing fixture.
 pub const buffer_limit = 64;
 const Pool = struct {
     id: ?Id,
@@ -28,11 +45,17 @@ const Pool = struct {
         const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (linux.errno(mapped) != .SUCCESS) return error.InvalidBacking;
         // No mapped byte is read or written by this private pool owner.
+        // zig-audit: acknowledge ptr_from_int
+        // reason: Only the checked successful mmap result becomes the exact bounded private backing mapping; no mapped bytes are dereferenced by this owner.
         return @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
     }
 
     fn close(pool: *const Pool) void {
+        // zig-audit: acknowledge discard
+        // reason: Retire the exact owned pool mapping when its last fixture resource closes.
         _ = linux.munmap(pool.memory.ptr, pool.memory.len);
+        // zig-audit: acknowledge discard
+        // reason: The private pool retains this transferred descriptor until final backing retirement; close consumes it once.
         _ = linux.close(pool.fd);
     }
 };
@@ -49,6 +72,7 @@ const Buffer = struct {
     format: wl.Shm.Format,
 };
 
+/// Maximum private surface slots for attachment lifetime witnesses.
 pub const surface_limit = 32;
 const Attachment = struct {
     buffer: usize,
@@ -72,6 +96,7 @@ pools: [pool_limit]?Pool = @splat(null),
 buffers: [buffer_limit]?Buffer = @splat(null),
 surfaces: [surface_limit]?Surface = @splat(null),
 
+/// Consume a private connected descriptor and register the actual SHM and compositor fixture roles.
 pub fn open(fixture: *Fixture, source: *Fd) !void {
     fixture.peer = try server.Peer.adopt(source, std.testing.allocator, &fixture.sequence, .{});
     errdefer fixture.peer.close();
@@ -89,6 +114,7 @@ fn cleanup(fixture: *Fixture) void {
     fixture.surfaces = @splat(null);
 }
 
+/// Retire the peer and every remaining fixture-owned backing and attachment.
 pub fn close(fixture: *Fixture) void {
     fixture.peer.close();
     fixture.cleanup();
@@ -257,6 +283,8 @@ fn commitSurface(fixture: *Fixture, id: Id) !void {
     if (surface.pending == .unchanged) return;
     const old = surface.committed;
     surface.committed = switch (surface.pending) {
+        // zig-audit: acknowledge unreachable
+        // reason: The preceding pending-state check returns for unchanged, so only detach or attach reaches the commit switch.
         .unchanged => unreachable,
         .detach => null,
         .attach => |attachment| blk: {
@@ -315,8 +343,12 @@ fn createPool(fixture: *Fixture, shm: Id, id: Id, fd: Fd, size: i32) !void {
     if (!try fixture.peer.checkNewId(id)) return;
     // No resource or FD transfer before exact request admission checks.
     const memory = Pool.map(fd, @intCast(size)) catch return fixture.refuse(shm, 2, "invalid pool backing");
+    // zig-audit: acknowledge discard
+    // reason: Resource admission or exact descriptor transfer failed before publication; unmap the locally owned candidate backing.
     errdefer _ = linux.munmap(memory.ptr, memory.len);
     if (!try fixture.peer.admitResource(id, wl.ShmPool, 1, fixture, .{ .request = poolRequest })) {
+        // zig-audit: acknowledge discard
+        // reason: Admission explicitly refused the pool; retire the candidate mapping without publishing backing state.
         _ = linux.munmap(memory.ptr, memory.len);
         return;
     }
@@ -329,6 +361,8 @@ fn resizePool(fixture: *Fixture, id: Id, size: i32) !void {
     const pool = &fixture.pools[fixture.findPool(id).?].?;
     if (size <= 0 or size > pool_max_bytes or size <= pool.memory.len) return fixture.refuse(id, 1, "invalid pool resize");
     const memory = Pool.map(pool.fd, @intCast(size)) catch return fixture.refuse(id, 1, "invalid pool backing size");
+    // zig-audit: acknowledge discard
+    // reason: Retire the exact old pool mapping before replacing its backing extent.
     _ = linux.munmap(pool.memory.ptr, pool.memory.len);
     pool.memory = memory;
 }
