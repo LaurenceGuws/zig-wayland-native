@@ -35,6 +35,7 @@ const Io = std.Io;
 /// stray huge file cannot exhaust memory.
 const max_file_size = 64 * 1024 * 1024;
 
+/// Serve the selected generated documentation directory on the local loopback endpoint.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;

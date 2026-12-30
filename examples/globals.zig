@@ -8,11 +8,16 @@ const std = @import("std");
 const Connection = @import("client").Connection;
 const wl = @import("wayland-protocols").wl;
 
+/// Print every global advertised by the configured compositor through the typed client.
 pub fn main(init: std.process.Init) !void {
     var domain = @import("client").Domain.init(1);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example owns its original single-connection domain and retires the connection before domain teardown.
     defer domain.deinit() catch unreachable;
     var owner: @import("client").Owner = .{};
     const conn = try owner.connect(&domain, init.gpa, init.environ_map, .{});
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example closes its original stable owner outside any borrowed callback or concurrent dispatch.
     defer owner.close() catch unreachable;
 
     var buffer: [4096]u8 = undefined;

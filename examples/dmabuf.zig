@@ -46,6 +46,7 @@ const State = struct {
     running: bool = true,
 };
 
+/// Run the CPU-filled DMA-BUF window example with optional explicit synchronization.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -61,9 +62,13 @@ pub fn main(init: std.process.Init) !void {
     defer udmabuf.close();
 
     var domain = @import("client").Domain.init(1);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example owns its original single-connection domain and retires the connection before domain teardown.
     defer domain.deinit() catch unreachable;
     var owner: @import("client").Owner = .{};
     const conn = try owner.connect(&domain, gpa, init.environ_map, .{});
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example closes its original stable owner outside any borrowed callback or concurrent dispatch.
     defer owner.close() catch unreachable;
     const s = conn.requests();
 
@@ -119,6 +124,10 @@ pub fn main(init: std.process.Init) !void {
                 i -= 1;
                 const buffer = pool.buffers.items[i];
                 if (buffer.state != .busy or !buffer.explicit_release) continue;
+                // zig-audit: acknowledge align_cast
+                // reason: The example’s allocator returns a naturally aligned Memory pointer for every acquired DMA-BUF.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Only this example’s own buffer allocator produced the handle, so recover its concrete Memory type.
                 const memory: *Udmabuf.Memory = @ptrCast(@alignCast(buffer.storage.dmabuf.handle.?));
                 if (try d.query(memory.syncobj) >= memory.point) {
                     pool.released(buffer);
@@ -129,6 +138,10 @@ pub fn main(init: std.process.Init) !void {
 
         if (state.configured and presenter.ready()) {
             if (try pool.acquire(state.width, state.height, .xrgb8888)) |buffer| {
+                // zig-audit: acknowledge align_cast
+                // reason: The example’s allocator returns a naturally aligned Memory pointer for every acquired DMA-BUF.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Only this example’s own buffer allocator produced the handle, so recover its concrete Memory type.
                 const memory: *Udmabuf.Memory = @ptrCast(@alignCast(buffer.storage.dmabuf.handle.?));
                 try memory.draw(buffer, frames);
                 if (drm) |*d| {
@@ -161,11 +174,15 @@ pub fn main(init: std.process.Init) !void {
         // Wait for the compositor, but not for ever: a release point may
         // signal while the socket stays quiet.
         try conn.flush();
+        // zig-audit: acknowledge discard
+        // reason: Application listener state and explicit release points govern frame progress; decoded event counts are immaterial.
         _ = try conn.dispatchPending();
         var poll_fds: [1]linux.pollfd = .{try conn.pollInterest()};
         const ready = linux.poll(&poll_fds, 1, if (drm != null) 5 else -1);
         if (linux.errno(ready) == .SUCCESS and ready > 0) {
             try conn.read();
+            // zig-audit: acknowledge discard
+            // reason: Application listener state and explicit release points govern frame progress; decoded event counts are immaterial.
             _ = try conn.dispatchPending();
         }
     }
@@ -207,9 +224,13 @@ const DrmSyncobj = struct {
             if (main_device) |want| if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{}, &st)) == .SUCCESS and
                 makedev(st.rdev_major, st.rdev_minor) == want)
             {
+                // zig-audit: acknowledge discard
+                // reason: The preferred render node is now selected; retire the unused owned fallback descriptor once.
                 if (fallback) |f| _ = linux.close(f);
                 return .{ .fd = fd };
             };
+            // zig-audit: acknowledge discard
+            // reason: Only the first fallback remains owned; each later unselected descriptor retires once.
             if (fallback == null) fallback = fd else _ = linux.close(fd);
         }
         return .{ .fd = fallback orelse return error.NoRenderNode };
@@ -221,9 +242,13 @@ const DrmSyncobj = struct {
     }
 
     fn close(d: *DrmSyncobj) void {
+        // zig-audit: acknowledge discard
+        // reason: Retire this exact example-owned DRM render descriptor and its remaining kernel handle references once.
         _ = linux.close(d.fd);
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: Each DRM ioctl uses its own exact extern argument record type, retained on the caller stack during the syscall.
     fn ioctl(d: *const DrmSyncobj, request: u32, arg: anytype) !void {
         while (true) {
             switch (linux.errno(linux.ioctl(d.fd, request, @intFromPtr(arg)))) {
@@ -246,6 +271,8 @@ const DrmSyncobj = struct {
 
     fn destroy(d: *const DrmSyncobj, handle: u32) void {
         var arg: Destroy = .{ .handle = handle };
+        // zig-audit: acknowledge empty_catch
+        // reason: The ioctl helper reports the precise kernel error; final closure of this example-owned render descriptor retires any remaining kernel handles.
         d.ioctl(destroy_ioctl, &arg) catch {};
     }
 
@@ -320,9 +347,10 @@ const Udmabuf = struct {
 
         fn draw(m: *Memory, buffer: *present.Buffer, frame: usize) !void {
             try m.sync(sync_start | sync_write);
-            defer m.sync(sync_end | sync_write) catch {};
             const shift = frame * 4;
             for (0..buffer.height) |y| {
+                // zig-audit: acknowledge ptr_cast
+                // reason: The checked XRGB8888 allocation exposes four-byte pixels within each admitted row; alignment 1 preserves the original byte-slice alignment contract.
                 const row: []align(1) u32 = @ptrCast(m.pixels[y * buffer.stride ..][0 .. buffer.width * 4]);
                 for (row, 0..) |*pixel, x| {
                     const r: u32 = if (((x + shift) / 32 + y / 32) % 2 == 0) 0xc0 else 0x60;
@@ -331,6 +359,9 @@ const Udmabuf = struct {
                     pixel.* = r << 16 | g << 8 | b;
                 }
             }
+            // A completed CPU access is required before the caller signals
+            // the acquire point or presents this buffer.
+            try m.sync(sync_end | sync_write);
         }
 
         fn sync(m: *Memory, flags: u64) !void {
@@ -349,6 +380,8 @@ const Udmabuf = struct {
     }
 
     fn close(u: *Udmabuf) void {
+        // zig-audit: acknowledge discard
+        // reason: Retire the example-owned udmabuf device descriptor after all allocations have been freed.
         _ = linux.close(u.device);
     }
 
@@ -356,7 +389,15 @@ const Udmabuf = struct {
         return .{ .context = u, .allocate = allocate, .free = free };
     }
 
+    // zig-audit: acknowledge anyopaque
+    // reason: The generic buffer allocator stores the exact caller-owned Udmabuf context paired with its allocate/free functions.
+    // zig-audit: acknowledge anyerror
+    // reason: The allocator’s established callback contract allows concrete kernel, mapping and timeline import errors to reach the pool unchanged.
     fn allocate(context: ?*anyopaque, width: u32, height: u32, format: present.Format, modifiers: []const u64) anyerror!present.Dmabuf.Allocation {
+        // zig-audit: acknowledge align_cast
+        // reason: The concrete Udmabuf owner supplies its naturally aligned pointer at allocator construction.
+        // zig-audit: acknowledge ptr_cast
+        // reason: The paired allocator callback restores the original Udmabuf context type.
         const u: *Udmabuf = @ptrCast(@alignCast(context.?));
         // The CPU can only write plain rows: LINEAR if it is offered, or the
         // implicit modifier, under which memory with no driver metadata is
@@ -367,14 +408,20 @@ const Udmabuf = struct {
         // GPUs want linear rows aligned: radeonsi refuses to import a LINEAR
         // buffer whose stride is not a multiple of 256, and it is the
         // strictest of the common drivers.
-        const stride = std.mem.alignForward(u32, width * (format.bytesPerPixel() orelse return error.UnsupportedFormat), 256);
-        const size = std.mem.alignForward(usize, @as(usize, stride) * height, std.heap.pageSize());
+        const row = std.math.mul(u32, width, format.bytesPerPixel() orelse return error.UnsupportedFormat) catch return error.InvalidSize;
+        const stride = (std.math.add(u32, row, 255) catch return error.InvalidSize) & ~@as(u32, 255);
+        const bytes = std.math.mul(usize, stride, height) catch return error.InvalidSize;
+        const padding = std.heap.pageSize() - 1;
+        const size = (std.math.add(usize, bytes, padding) catch return error.InvalidSize) & ~padding;
+        const extent = std.math.cast(i64, size) orelse return error.InvalidSize;
 
         const memfd_rc = linux.memfd_create("udmabuf", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
         if (linux.errno(memfd_rc) != .SUCCESS) return error.SystemResources;
         const memfd: linux.fd_t = @intCast(memfd_rc);
+        // zig-audit: acknowledge discard
+        // reason: The candidate backing descriptor remains locally owned until allocation publication; failed setup retires it once.
         errdefer _ = linux.close(memfd);
-        if (linux.errno(linux.ftruncate(memfd, @intCast(size))) != .SUCCESS) return error.SystemResources;
+        if (linux.errno(linux.ftruncate(memfd, extent)) != .SUCCESS) return error.SystemResources;
         // udmabuf insists that the memory cannot shrink out from under it.
         if (linux.errno(linux.fcntl(memfd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK)) != .SUCCESS) return error.SystemResources;
 
@@ -382,21 +429,33 @@ const Udmabuf = struct {
         const dmabuf_rc = linux.ioctl(u.device, create_ioctl, @intFromPtr(&request));
         if (linux.errno(dmabuf_rc) != .SUCCESS) return error.UdmabufCreateFailed;
         const dmabuf: linux.fd_t = @intCast(dmabuf_rc);
+        // zig-audit: acknowledge discard
+        // reason: The candidate DMA-BUF descriptor remains locally owned until successful allocation publication.
         errdefer _ = linux.close(dmabuf);
 
         const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, memfd, 0);
         if (linux.errno(mapped) != .SUCCESS) return error.SystemResources;
+        // zig-audit: acknowledge ptr_from_int
+        // reason: Only the checked successful mmap return becomes the exact bounded backing slice.
+        const pixels = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
+        // zig-audit: acknowledge discard
+        // reason: If subsequent memory or timeline allocation fails, retire the locally owned candidate mapping.
+        errdefer _ = linux.munmap(pixels.ptr, pixels.len);
 
         const memory = try std.heap.page_allocator.create(Memory);
+        errdefer std.heap.page_allocator.destroy(memory);
         memory.* = .{
             .memfd = memfd,
             .dmabuf = dmabuf,
-            .pixels = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size],
+            .pixels = pixels,
         };
         if (u.explicit) |e| {
             memory.syncobj = try e.drm.create();
+            errdefer e.drm.destroy(memory.syncobj);
             const timeline_fd = try e.drm.exportFd(memory.syncobj);
             // Sent and flushed before this returns, so the fd can go.
+            // zig-audit: acknowledge discard
+            // reason: Import duplicates the exported timeline descriptor; retire this caller-owned original on success or failure.
             defer _ = linux.close(timeline_fd);
             memory.timeline = try e.syncobj.importTimeline(timeline_fd);
         }
@@ -408,15 +467,33 @@ const Udmabuf = struct {
         };
     }
 
+    // zig-audit: acknowledge anyopaque
+    // reason: The allocator contract supplies the exact stable Udmabuf context originally installed.
+    // zig-audit: acknowledge anyopaque
+    // reason: The pool returns the exact opaque allocation handle originally supplied by this example’s allocator.
     fn free(context: ?*anyopaque, handle: ?*anyopaque) void {
+        // zig-audit: acknowledge align_cast
+        // reason: The concrete Udmabuf owner supplies its naturally aligned pointer at allocator construction.
+        // zig-audit: acknowledge ptr_cast
+        // reason: The paired allocator callback restores the original Udmabuf context type.
         const u: *Udmabuf = @ptrCast(@alignCast(context.?));
+        // zig-audit: acknowledge align_cast
+        // reason: This allocator’s original Memory allocation has the concrete type’s alignment.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Recover the exact concrete Memory owner from this allocator’s returned handle.
         const memory: *Memory = @ptrCast(@alignCast(handle.?));
         if (u.explicit) |e| {
-            if (memory.timeline) |t| t.destroy(e.syncobj.conn) catch {};
+            if (memory.timeline) |t| t.destroy(e.syncobj.conn) catch |err| e.syncobj.conn.abandon(err);
             e.drm.destroy(memory.syncobj);
         }
+        // zig-audit: acknowledge discard
+        // reason: Retire the admitted backing mapping exactly once after the pool releases its allocation.
         _ = linux.munmap(memory.pixels.ptr, memory.pixels.len);
+        // zig-audit: acknowledge discard
+        // reason: Retire the exact DMA-BUF descriptor belonging to this freed allocation.
         _ = linux.close(memory.dmabuf);
+        // zig-audit: acknowledge discard
+        // reason: Retire the exact original memory descriptor once the mapping and DMA-BUF are retired.
         _ = linux.close(memory.memfd);
         std.heap.page_allocator.destroy(memory);
     }

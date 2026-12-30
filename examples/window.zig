@@ -28,6 +28,7 @@ const State = struct {
     running: bool = true,
 };
 
+/// Run the ordinary CPU-rendered window example through the typed client and presenter.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -38,9 +39,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var domain = @import("client").Domain.init(1);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example owns its original single-connection domain and retires the connection before domain teardown.
     defer domain.deinit() catch unreachable;
     var owner: @import("client").Owner = .{};
     const conn = try owner.connect(&domain, gpa, init.environ_map, .{});
+    // zig-audit: acknowledge catch_unreachable
+    // reason: This example closes its original stable owner outside any borrowed callback or concurrent dispatch.
     defer owner.close() catch unreachable;
     const s = conn.requests();
 
@@ -86,6 +91,8 @@ pub fn main(init: std.process.Init) !void {
                 };
             }
         }
+        // zig-audit: acknowledge discard
+        // reason: The loop uses configure, frame readiness and close state from listeners; event counts do not drive presentation.
         _ = try conn.dispatch();
     }
 }
@@ -94,6 +101,8 @@ pub fn main(init: std.process.Init) !void {
 fn draw(buffer: *present.Buffer, frame: usize) void {
     const shift = frame * 4;
     for (0..buffer.height) |y| {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Each admitted XRGB8888 row consists of four-byte pixels; use alignment 1 because the byte slice need not guarantee u32 alignment.
         const row: []align(1) u32 = @ptrCast(buffer.pixels()[y * buffer.stride ..][0 .. buffer.width * 4]);
         for (row, 0..) |*pixel, x| {
             const r: u32 = @intCast(x * 255 / buffer.width);

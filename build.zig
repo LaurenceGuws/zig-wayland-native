@@ -44,6 +44,7 @@ pub fn addProtocols(b: *std.Build, wayland_dep: *std.Build.Dependency, options: 
     );
 }
 
+/// Consumer-selected additional protocol sources and generated module build settings.
 pub const ProtocolOptions = struct {
     /// Protocol files to generate bindings for beside the default two.
     extra: []const std.Build.LazyPath = &.{},
@@ -114,6 +115,7 @@ fn presentModule(
 /// this single generated module, just like the presenter.
 pub const ServerOptions = struct { qualification: bool = false };
 
+/// Build the server module against the consumer’s exact generated protocol identity.
 pub fn addServer(b: *std.Build, wayland_dep: *std.Build.Dependency, protocols: *std.Build.Module, options: ServerOptions) *std.Build.Module {
     return serverModule(
         b,
@@ -167,9 +169,9 @@ pub fn build(b: *std.Build) void {
     // is run.
     const wayland_xml = b.lazyDependency("wayland_xml", .{});
     const wayland_protocols = b.lazyDependency("wayland_protocols", .{});
-    const core_dir: std.Build.LazyPath = if (wayland_xml) |d| d.path("protocol") else b.path("src");
+    const wayland_xml_dir: std.Build.LazyPath = if (wayland_xml) |d| d.path("protocol") else b.path("src");
     const protocols_dir: std.Build.LazyPath = if (wayland_protocols) |d| d.path(".") else b.path("src");
-    b.addNamedLazyPath("wayland-core", core_dir);
+    b.addNamedLazyPath("wayland-core", wayland_xml_dir);
     b.addNamedLazyPath("wayland-protocols", protocols_dir);
 
     // -- modules -------------------------------------------------------------
@@ -230,7 +232,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(scanner_exe);
 
     const default_xml: []const std.Build.LazyPath = &.{
-        core_dir.path(b, "wayland.xml"),
+        wayland_xml_dir.path(b, "wayland.xml"),
         protocols_dir.path(b, "stable/xdg-shell/xdg-shell.xml"),
     };
     // The bindings the tests and examples use: the default two, and the two
@@ -402,7 +404,7 @@ pub fn build(b: *std.Build) void {
     // which is the real test of the scanner: several hundred interfaces
     // written by many hands, every one of which has to come out as Zig that
     // compiles.
-    const everything = generate(b, scanner_exe, protocol, &.{core_dir.path(b, "wayland.xml")}, .{
+    const everything = generate(b, scanner_exe, protocol, &.{wayland_xml_dir.path(b, "wayland.xml")}, .{
         .extra = if (wayland_protocols) |d| allProtocols(b, d) else &.{},
         .target = target,
         .optimize = optimize,
@@ -446,6 +448,8 @@ pub fn build(b: *std.Build) void {
     // that the docs server can be handed it: 0.17 cannot name an install
     // path while configuring.
     const docs_tree = b.addWriteFiles();
+    // zig-audit: acknowledge discard
+    // reason: Register the index in the build-owned documentation tree; the aggregate directory owns the resulting lazy path.
     _ = docs_tree.addCopyFile(b.path("tools/docs_index.html"), "index.html");
     for ([_]struct { []const u8, *std.Build.Module }{
         .{ "scanner", scanner },
@@ -455,6 +459,8 @@ pub fn build(b: *std.Build) void {
     }) |entry| {
         const name, const module = entry;
         const library = b.addLibrary(.{ .name = name, .root_module = module });
+        // zig-audit: acknowledge discard
+        // reason: Register each module’s docs in the same aggregate directory; no caller uses individual copy paths.
         _ = docs_tree.addCopyDirectory(library.getEmittedDocs(), name, .{});
     }
     const install_docs = b.addInstallDirectory(.{
@@ -513,6 +519,8 @@ fn allProtocols(b: *std.Build, dep: *std.Build.Dependency) []const std.Build.Laz
     var dir = dep.builder.root.root_dir.handle.openDir(io, ".", .{ .iterate = true }) catch |e|
         std.debug.panic("cannot open the wayland-protocols tree: {t}", .{e});
     defer dir.close(io);
+    // zig-audit: acknowledge panic
+    // reason: The infallible build graph declaration cannot continue without the complete protocol corpus walker; configuration allocation failure is fatal.
     var walker = dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
 
@@ -525,6 +533,8 @@ fn allProtocols(b: *std.Build, dep: *std.Build.Dependency) []const std.Build.Laz
         if (std.mem.startsWith(u8, entry.path, "unstable/linux-dmabuf/")) continue;
         if (std.mem.eql(u8, entry.path, "unstable/tablet/tablet-unstable-v2.xml")) continue;
         if (std.mem.eql(u8, entry.path, "unstable/xdg-shell/xdg-shell-unstable-v5.xml")) continue;
+        // zig-audit: acknowledge panic
+        // reason: Configuration must collect the entire sorted protocol corpus; returning an incomplete list would change generated bindings.
         paths.append(b.allocator, b.dupe(entry.path)) catch @panic("OOM");
     }
     std.mem.sort([]const u8, paths.items, {}, struct {
@@ -533,6 +543,8 @@ fn allProtocols(b: *std.Build, dep: *std.Build.Dependency) []const std.Build.Laz
         }
     }.lessThan);
 
+    // zig-audit: acknowledge panic
+    // reason: The build-owned immutable path list must represent every discovered file; fatal configuration OOM cannot produce a partial graph.
     const result = b.allocator.alloc(std.Build.LazyPath, paths.items.len) catch @panic("OOM");
     for (paths.items, result) |path, *lp| lp.* = dep.path(path);
     return result;
