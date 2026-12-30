@@ -29,6 +29,7 @@ fn unlinkOwned(path: [:0]const u8, identity: Identity) Error!void {
     }
 }
 
+/// Own a listening descriptor and its exact bound socket identity until close.
 pub const Listener = struct {
     fd: linux.fd_t = -1,
     path: [108]u8 = @splat(0),
@@ -48,8 +49,12 @@ pub const Listener = struct {
             else => return error.Unexpected,
         }
         const fd: linux.fd_t = @intCast(rc);
+        // zig-audit: acknowledge discard
+        // reason: If open fails, this fresh descriptor has not transferred to a Listener; retire it once.
         errdefer _ = linux.close(fd);
         const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
+        // zig-audit: acknowledge ptr_cast
+        // reason: Pass the bounded concrete Unix address to the Linux generic bind ABI.
         switch (linux.errno(linux.bind(fd, @ptrCast(&address), len))) {
             .SUCCESS => {},
             .ADDRINUSE => return error.AddressInUse,
@@ -62,6 +67,8 @@ pub const Listener = struct {
         @memcpy(listener.path[0..path.len], path);
         const zpath = listener.path[0..listener.path_len :0];
         listener.identity = try statIdentity(zpath) orelse return error.FileNotFound;
+        // zig-audit: acknowledge empty_catch
+        // reason: On listen failure attempt only identity-checked cleanup; preserve the original setup error and never remove a replaced pathname.
         errdefer unlinkOwned(zpath, listener.identity) catch {};
         switch (linux.errno(linux.listen(fd, backlog))) {
             .SUCCESS => return listener,
@@ -85,6 +92,7 @@ pub const Listener = struct {
         };
     }
 
+    /// Observe read readiness for the borrowed listening descriptor.
     pub fn pollInterest(listener: *const Listener) Error!linux.pollfd {
         if (listener.fd < 0) return error.InvalidSocket;
         return .{ .fd = listener.fd, .events = linux.POLL.IN };
@@ -94,6 +102,8 @@ pub const Listener = struct {
     /// inode. A missing or replaced pathname is never reclaimed as ours.
     pub fn close(listener: *Listener) Error!void {
         if (listener.fd < 0) return;
+        // zig-audit: acknowledge discard
+        // reason: Close consumes this exact listener descriptor before pathname retirement; never retry a Linux close.
         _ = linux.close(listener.fd);
         defer listener.* = .{};
         try unlinkOwned(listener.path[0..listener.path_len :0], listener.identity);

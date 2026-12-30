@@ -4,11 +4,14 @@ const std = @import("std");
 const linux = std.os.linux;
 const protocol = @import("protocol");
 const wire = protocol.wire;
+// zig-audit: acknowledge vague_name
+// reason: Core names the actual Wayland core protocol metadata namespace, separate from generated extensions.
 const core = protocol.core;
 const wl = @import("wayland-protocols").wl;
 const socket = @import("socket");
 const Fd = protocol.Fd;
 const Id = protocol.ObjectId;
+/// Local Unix listener owner for explicitly named sockets.
 pub const Listener = @import("listener.zig").Listener;
 
 /// Explicit per-peer admission limits. Storage grows only when actual
@@ -47,9 +50,20 @@ pub const Resource = struct {
     version: u32,
     stamp: u64,
 };
+// zig-audit: acknowledge anyopaque
+// reason: Each typed request trampoline receives the exact caller-owned context supplied for its implementation.
+// zig-audit: acknowledge anyerror
+// reason: Concrete domain request handlers may report their own errors to the peer dispatch owner.
 const Handler = *const fn (*Peer, Id, u16, []const protocol.Arg, ?*anyopaque) anyerror!void;
+// zig-audit: acknowledge anyopaque
+// reason: A bound factory receives the exact stable context from its global declaration.
+// zig-audit: acknowledge anyerror
+// reason: The bound callback may report its own allocation or domain setup failures.
 const Bind = *const fn (*Peer, Id, u32, ?*anyopaque) anyerror!void;
+/// Distinguish ordered resource retirement from peer disconnection.
 pub const DestroyReason = enum { retired, disconnected };
+// zig-audit: acknowledge anyopaque
+// reason: Retire the exact resource through the original implementation’s typed destroy context.
 const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void;
 /// The address of this explicit, caller-owned key identifies a typed
 /// implementation, even among multiple roles of the same wire interface.
@@ -57,6 +71,7 @@ const Destroy = *const fn (*Peer, Id, Resource, ?*anyopaque, DestroyReason) void
 pub fn ContextKey(comptime T: type) type {
     return struct {
         marker: u8 = 0,
+        /// The concrete context type associated with this stable key.
         pub const Payload = T;
     };
 }
@@ -67,10 +82,18 @@ fn ContextPayload(comptime Key: type) type {
 
 const Implementation = struct {
     handler: Handler,
+    // zig-audit: acknowledge anyopaque
+    // reason: Store a caller-owned implementation context paired with its concrete typed handler and destructor.
     context: ?*anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: Only the address of the caller’s stable typed ContextKey is compared; no payload is read through erasure.
     key: ?*anyopaque,
     destroy: ?Destroy,
 
+    // zig-audit: acknowledge anytype
+    // reason: The caller chooses a concrete stable pointer or null for this generated interface.
+    // zig-audit: acknowledge anytype
+    // reason: The comptime callback record selects typed request, optional destroy and optional context-key handlers.
     fn init(comptime T: type, context: anytype, comptime callbacks: anytype) Implementation {
         const destroy = if (@hasField(@TypeOf(callbacks), "destroy")) callbacks.destroy else null;
         return .{
@@ -80,6 +103,10 @@ const Implementation = struct {
                 if (@TypeOf(context) == @TypeOf(null)) @compileError("a context key needs a concrete context pointer");
                 const Context = @typeInfo(@TypeOf(context)).pointer.child;
                 const key: *ContextKey(Context) = callbacks.key;
+                // zig-audit: acknowledge anyopaque
+                // reason: The concrete key address is retained without owning or inspecting its payload.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Erase the already type-checked ContextKey(Context) pointer solely for identity comparison.
                 break :blk @as(*anyopaque, @ptrCast(key));
             } else null,
             .destroy = Peer.destroyHandler(@TypeOf(context), destroy),
@@ -98,6 +125,10 @@ pub const Global = struct {
     bound: ?Bind,
 
     /// Describe one typed global without allocating storage or announcing it.
+    // zig-audit: acknowledge anytype
+    // reason: The display chooses its concrete stable global context or null, not a transport-defined context type.
+    // zig-audit: acknowledge anytype
+    // reason: The generated interface and callback record define the typed bind and resource handlers.
     pub fn init(name: u32, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) Global {
         const bound = if (@hasField(@TypeOf(callbacks), "bound")) callbacks.bound else null;
         return .{
@@ -120,22 +151,29 @@ const Slot = union(enum) { vacant, reserved: Live, live: Live, retiring };
 /// The display's current authorization for a global. A bind rechecks this
 /// policy even if the original announcement preceded a revocation.
 pub const GlobalFilter = struct {
+    // zig-audit: acknowledge anyopaque
+    // reason: The display owns this stable global visibility filter context.
     context: *anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: The visibility callback uses the exact display-owned filter context supplied at installation.
     visible: *const fn (*const Peer, u32, *const protocol.Interface, *anyopaque) bool,
 };
 
 /// One display-owned notification before this peer retires its resources.
 /// The peer is already disconnected for all authority checks at callback entry.
 pub const CloseObserver = struct {
+    // zig-audit: acknowledge anyopaque
+    // reason: The display owns this stable close observer context until the notification.
     context: *anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: The close observer receives its original caller-owned context after peer authority is fenced.
     notify: *const fn (*Peer, *anyopaque) void,
 };
 
-/// One exclusively transferred peer. The owner must keep this value stable and
-/// close it exactly once. No other thread or descriptor alias may access it.
 /// One interface's exact child count within a synchronous introduction cohort.
 pub const Introduction = struct { interface: *const protocol.Interface, count: usize };
 
+/// Whether private transport observation and admission witnesses are compiled.
 pub const qualification_build = @import("builtin").is_test or @import("server_options").qualification;
 const testing_build = qualification_build;
 /// Read-only private qualification observations at the real transport seam.
@@ -143,10 +181,20 @@ pub const Trace = union(enum) {
     event: struct { receiver: Id, interface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg },
     retired: struct { handle: protocol.Handle, reason: DestroyReason },
 };
+// zig-audit: acknowledge anyopaque
+// reason: The private observer retains the exact fixture context without owning its storage.
+// zig-audit: acknowledge anyopaque
+// reason: The paired observer callback receives that same context with read-only transport receipts.
 const TraceObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque, Trace) void };
 const AdmissionFault = struct { interface: *const protocol.Interface, remaining: usize };
+// zig-audit: acknowledge anyopaque
+// reason: The private no-memory observer retains its exact fixture context.
+// zig-audit: acknowledge anyopaque
+// reason: The paired observer gets that same context on the actual refusal path.
 const NoMemoryObserver = struct { context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void };
 
+/// One exclusively transferred connected peer. Keep it at a stable address
+/// and retire it through close; the caller owns its event-loop turns.
 pub const Peer = struct {
     fd: Fd = -1,
     allocator: ?std.mem.Allocator = null,
@@ -182,12 +230,18 @@ pub const Peer = struct {
     test_admission_fault: if (testing_build) ?AdmissionFault else void = if (testing_build) null else {},
     test_no_memory_observer: if (testing_build) ?NoMemoryObserver else void = if (testing_build) null else {},
 
+    /// Install the one private observer of actual queued events and resource retirements.
+    // zig-audit: acknowledge anyopaque
+    // reason: The fixture supplies its own stable observation context.
+    // zig-audit: acknowledge anyopaque
+    // reason: The private callback receives this exact context alongside the observed trace.
     pub fn setTraceObserverForTest(peer: *Peer, context: *anyopaque, notify: *const fn (*Peer, *anyopaque, Trace) void) void {
         if (comptime !testing_build) @compileError("transport trace is qualification-only");
         std.debug.assert(peer.test_trace_observer == null);
         peer.test_trace_observer = .{ .context = context, .notify = notify };
     }
 
+    /// Remove the private observer before retiring its context.
     pub fn clearTraceObserverForTest(peer: *Peer) void {
         if (comptime !testing_build) @compileError("transport trace is qualification-only");
         peer.test_trace_observer = null;
@@ -214,6 +268,10 @@ pub const Peer = struct {
 
     /// Observe the actual no-memory refusal before peer teardown; never
     /// suppress the real protocol error, mutate authority, or continue dispatch.
+    // zig-audit: acknowledge anyopaque
+    // reason: The fixture supplies its own stable no-memory observation context.
+    // zig-audit: acknowledge anyopaque
+    // reason: The paired observer receives the same context for the actual terminal refusal.
     pub fn observeNoMemoryForTest(peer: *Peer, context: *anyopaque, notify: *const fn (*Peer, *anyopaque) void) void {
         if (comptime !testing_build) @compileError("no-memory observation is test-only");
         std.debug.assert(peer.test_no_memory_observer == null);
@@ -251,6 +309,8 @@ pub const Peer = struct {
 
     fn discardFds(peer: *Peer) void {
         for (peer.incoming_fds[0..peer.incoming_fd_count]) |fd| if (fd >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Close each still-owned unread incoming descriptor once during peer retirement.
             _ = linux.close(fd);
         };
         peer.incoming_fd_count = 0;
@@ -264,6 +324,7 @@ pub const Peer = struct {
         peer.terminal = true;
     }
 
+    /// Fence peer authority and retire owned resources and descriptors outside borrowed dispatch.
     pub fn close(peer: *Peer) void {
         if (peer.closing) return;
         if (peer.dispatching or peer.retirement != null) {
@@ -280,7 +341,11 @@ pub const Peer = struct {
         peer.closeResources(peer.client_resources.items, 0);
         peer.closeResources(peer.server_resources.items, Id.server_start);
         peer.discardFds();
+        // zig-audit: acknowledge discard
+        // reason: Teardown retires each unsent descriptor still owned by this peer’s queue once.
         for (peer.outgoing_fds.items[peer.outgoing_fd_head..]) |fd| _ = linux.close(fd);
+        // zig-audit: acknowledge discard
+        // reason: The peer consumed this connected descriptor at admission; close retires its exact ownership once.
         if (peer.fd >= 0) _ = linux.close(peer.fd);
         peer.freeStorage();
         peer.* = .{};
@@ -341,10 +406,12 @@ pub const Peer = struct {
         return socket.peerCredentials(peer.fd);
     }
 
+    /// Observe whether the ordered output queue still contains bytes to send.
     pub fn writable(peer: *const Peer) bool {
         return peer.outgoing_head < peer.outgoing.items.len;
     }
 
+    /// Observe whether the live peer is ready to consume another input turn.
     pub fn readable(peer: *const Peer) bool {
         return peer.fd >= 0 and !peer.terminal and !peer.writable();
     }
@@ -478,6 +545,8 @@ pub const Peer = struct {
         switch (progress) {
             .transferred => |sent| {
                 std.debug.assert(sent.fds == pending.fds.len);
+                // zig-audit: acknowledge discard
+                // reason: A positive send transferred this entire descriptor prefix; retire the sender-owned copies once.
                 for (pending.fds) |fd| _ = linux.close(fd);
                 peer.outgoing_fd_head += sent.fds;
                 peer.outgoing_head += sent.bytes;
@@ -493,6 +562,8 @@ pub const Peer = struct {
                 }
             },
             .blocked, .interrupted => return,
+            // zig-audit: acknowledge unreachable
+            // reason: socket.send reports transfer, block, interruption or error, never idle; flush is called only with queued bytes.
             .idle => unreachable,
         }
         if (!peer.writable()) {
@@ -538,6 +609,8 @@ pub const Peer = struct {
         var offset: usize = 0;
         var refused_fds = false;
         while (offset + @sizeOf(linux.cmsghdr) <= msg.controllen) {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Read a complete Linux ancillary header from the populated control buffer after checking its available extent.
             const header: *align(1) const linux.cmsghdr = @ptrCast(control[offset..].ptr);
             if (header.len < @sizeOf(linux.cmsghdr) or header.len > msg.controllen - offset) break;
             if (header.level == linux.SOL.SOCKET and header.type == linux.SCM.RIGHTS) {
@@ -546,6 +619,8 @@ pub const Peer = struct {
                 while (n + @sizeOf(Fd) <= data.len) : (n += @sizeOf(Fd)) {
                     const fd = std.mem.readInt(Fd, data[n..][0..@sizeOf(Fd)], @import("builtin").cpu.arch.endian());
                     if (!peer.allow_request_fds or peer.incoming_fd_count == peer.incoming_fds.len) {
+                        // zig-audit: acknowledge discard
+                        // reason: The newly received refused descriptor never enters the peer’s request inventory; retire it once.
                         _ = linux.close(fd);
                         refused_fds = true;
                     } else {
@@ -596,12 +671,22 @@ pub const Peer = struct {
 
     /// Borrow the typed context of this exact implementation, not merely any
     /// resource exposing the same wire interface. Absent or inert is null.
+    // zig-audit: acknowledge anytype
+    // reason: A concrete typed ContextKey supplies the implementation payload type for the exact stamped lookup.
     pub fn resourceContext(peer: *const Peer, receiver: protocol.Handle, comptime T: type, key: anytype) ?*ContextPayload(@TypeOf(key)) {
         const Payload = ContextPayload(@TypeOf(key));
         const typed_key: *ContextKey(Payload) = key;
         const live = peer.liveResource(receiver.id) orelse return null;
         if (live.resource.stamp != receiver.stamp or !protocol.request.interfaceMatches(live.resource.interface, &T.interface) or
+            // zig-audit: acknowledge anyopaque
+            // reason: Compare only the caller-supplied stable key address after exact stamp and interface checks.
+            // zig-audit: acknowledge ptr_cast
+            // reason: Erase the checked concrete key pointer for identity comparison, not payload access.
             live.implementation.key != @as(*anyopaque, @ptrCast(typed_key))) return null;
+        // zig-audit: acknowledge align_cast
+        // reason: Matching stable key identity is paired with the original naturally aligned implementation context.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Restore the concrete ContextKey payload pointer only after exact stamp, interface and key checks.
         return @ptrCast(@alignCast(live.implementation.context orelse return null));
     }
 
@@ -609,6 +694,10 @@ pub const Peer = struct {
     /// without changing its wire ID, version or stamp. A bound factory may
     /// supply per-binding state; a retired domain role may install an inert
     /// handler. The caller owns the old borrowed context and its cleanup.
+    // zig-audit: acknowledge anytype
+    // reason: The caller supplies a new concrete stable context or null for the still-live typed occurrence.
+    // zig-audit: acknowledge anytype
+    // reason: A comptime callback record installs the replacement typed implementation without changing its resource identity.
     pub fn replaceImplementation(peer: *Peer, receiver: protocol.Handle, comptime T: type, context_value: anytype, comptime callbacks: anytype) !void {
         const slot = peer.resourceSlot(receiver.id) orelse return error.InvalidResource;
         if (slot.* != .live or slot.live.resource.stamp != receiver.stamp or
@@ -658,35 +747,69 @@ pub const Peer = struct {
         return true;
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: Accept the concrete caller pointer or null used by a generated typed implementation.
+    // zig-audit: acknowledge anyopaque
+    // reason: The paired trampoline reconstructs the caller’s context; transport storage does not access its layout.
     fn contextPointer(context: anytype) ?*anyopaque {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Erase only the supplied pointer; absent context remains null.
         return if (@TypeOf(context) == @TypeOf(null)) null else @ptrCast(context);
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: The concrete generated request handler determines its typed signature and error set.
     fn requestHandler(comptime T: type, comptime Context: type, comptime handler: anytype) Handler {
         return struct {
+            // zig-audit: acknowledge anyopaque
+            // reason: Receive the exact stored context paired with this typed request trampoline.
+            // zig-audit: acknowledge anyerror
+            // reason: Pass application handler failures through unchanged; invalid generated conversion remains a protocol refusal.
             fn dispatchRequest(p: *Peer, object: Id, opcode: u16, args: []const protocol.Arg, raw: ?*anyopaque) anyerror!void {
                 const request = T.Request.fromArgs(opcode, args) catch return p.refuse(object, 1, "invalid arguments");
                 if (comptime Context == @TypeOf(null)) return handler(p, object, request);
+                // zig-audit: acknowledge align_cast
+                // reason: The original pointer supplied with this trampoline retains its concrete alignment.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Restore the exact captured Context type only in the non-null typed handler branch.
                 return handler(p, object, @as(Context, @ptrCast(@alignCast(raw.?))), request);
             }
         }.dispatchRequest;
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: The optional caller-defined typed bind callback determines its concrete signature.
     fn bindHandler(comptime Context: type, comptime bound: anytype) ?Bind {
         if (comptime @TypeOf(bound) == @TypeOf(null)) return null;
         return struct {
+            // zig-audit: acknowledge anyopaque
+            // reason: The global declaration supplies this exact context with the paired typed bind callback.
+            // zig-audit: acknowledge anyerror
+            // reason: Return the caller-defined bind setup error unchanged to the peer dispatch owner.
             fn bind(p: *Peer, object: Id, version: u32, raw: ?*anyopaque) anyerror!void {
                 if (comptime Context == @TypeOf(null)) return bound(p, object, version);
+                // zig-audit: acknowledge align_cast
+                // reason: The original global context pointer is aligned for its captured concrete type.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Restore the original Context type in the non-null bind callback branch.
                 return bound(p, object, version, @as(Context, @ptrCast(@alignCast(raw.?))));
             }
         }.bind;
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: The optional caller-defined cleanup callback receives the concrete context and exact resource occurrence.
     fn destroyHandler(comptime Context: type, comptime callback: anytype) ?Destroy {
         if (comptime @TypeOf(callback) == @TypeOf(null)) return null;
         return struct {
+            // zig-audit: acknowledge anyopaque
+            // reason: The retiring implementation supplies the exact original context to its typed cleanup trampoline.
             fn destroy(p: *Peer, id: Id, value: Resource, raw: ?*anyopaque, reason: DestroyReason) void {
                 if (comptime Context == @TypeOf(null)) return callback(p, id, value, reason);
+                // zig-audit: acknowledge align_cast
+                // reason: The retired implementation retained the original naturally aligned concrete context pointer.
+                // zig-audit: acknowledge ptr_cast
+                // reason: Restore the paired Context type only for this implementation’s non-null cleanup callback.
                 callback(p, id, value, @as(Context, @ptrCast(@alignCast(raw.?))), reason);
             }
         }.destroy;
@@ -715,12 +838,20 @@ pub const Peer = struct {
         slot.* = .{ .live = try peer.newLive(iface, version, implementation) };
     }
 
+    // zig-audit: acknowledge anytype
+    // reason: The typed resource implementation borrows the caller’s concrete pointer or null.
+    // zig-audit: acknowledge anytype
+    // reason: Instantiate the concrete generated-interface callback record before installing the local slot.
     fn installResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !void {
         try peer.install(id, &T.interface, version, Implementation.init(T, context, callbacks));
     }
 
     /// Admit a client-created wire ID after the protocol role validates its
     /// request. A non-null context is an exclusively borrowed stable pointer.
+    // zig-audit: acknowledge anytype
+    // reason: The caller supplies a stable typed context for a validated client-created resource.
+    // zig-audit: acknowledge anytype
+    // reason: The comptime request and optional cleanup callback record belongs to the actual generated interface.
     pub fn admitResource(peer: *Peer, id: Id, comptime T: type, version: u32, context: anytype, comptime callbacks: anytype) !bool {
         if (peer.fd < 0 or peer.terminal) return error.ConnectionClosed;
         if (!peer.dispatching) return error.NoRequest;
@@ -778,6 +909,7 @@ pub const Peer = struct {
         try peer.emitRegistryEvent(1, args);
     }
 
+    /// Observe whether the named global announcement remains active.
     pub fn globalAvailable(peer: *const Peer, name: u32) bool {
         for (peer.globals.items) |announcement| {
             if (announcement.global.name == name) return !announcement.removed;
@@ -794,6 +926,8 @@ pub const Peer = struct {
         for (peer.globals.items, 0..) |announcement, index| {
             if (announcement.global.name != name) continue;
             if (!announcement.removed) return error.GlobalStillActive;
+            // zig-audit: acknowledge discard
+            // reason: The withdrawn announcement is no longer a bind target; its borrowed context remains the caller’s responsibility.
             _ = peer.globals.orderedRemove(index);
             return;
         }
@@ -822,13 +956,21 @@ pub const Peer = struct {
 
     fn finishRequestFds(peer: *Peer, count: usize) void {
         for (peer.incoming_fds[0..count]) |fd| if (fd >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Retire each request descriptor that was not taken by the typed handler.
             _ = linux.close(fd);
         };
         peer.incoming_fd_count -= count;
         std.mem.copyForwards(Fd, peer.incoming_fds[0..peer.incoming_fd_count], peer.incoming_fds[count..][0..peer.incoming_fd_count]);
     }
 
+    // zig-audit: acknowledge anyopaque
+    // reason: Outgoing descriptor preparation supplies the exact stable Peer as its custody callback context.
     fn claimedDescriptor(context: *anyopaque, fd: Fd) bool {
+        // zig-audit: acknowledge align_cast
+        // reason: The installed custody callback context is the naturally aligned original Peer address.
+        // zig-audit: acknowledge ptr_cast
+        // reason: Only the paired custody predicate restores the concrete Peer type.
         const peer: *Peer = @ptrCast(@alignCast(context));
         if (std.mem.indexOfScalar(Fd, peer.incoming_fds[0..peer.incoming_fd_count], fd) != null or
             std.mem.indexOfScalar(Fd, peer.outgoing_fds.items[peer.outgoing_fd_head..], fd) != null) return true;
@@ -871,6 +1013,10 @@ pub const Peer = struct {
     /// Introduce one server-created child in the event that publishes it.
     /// No externally visible reservation, no sparse ID, and no ownership
     /// transfer if the event cannot be queued.
+    // zig-audit: acknowledge anytype
+    // reason: The independent server-created child borrows a concrete typed caller context or null.
+    // zig-audit: acknowledge anytype
+    // reason: The typed child’s request and cleanup callback record is coupled to its atomic introduction event.
     pub fn introduce(peer: *Peer, parent: protocol.Handle, iface: *const protocol.Interface, opcode: u16, comptime T: type, context: anytype, comptime callbacks: anytype, args: []const protocol.request.Arg) !protocol.Handle {
         const live = peer.resource(parent.id) orelse return error.InvalidResource;
         if (peer.terminal or live.stamp != parent.stamp or !protocol.request.interfaceMatches(live.interface, iface)) return error.InvalidResource;
@@ -983,6 +1129,7 @@ pub const Peer = struct {
         if (spec.destructor) try peer.retire(id);
     }
 
+    /// Retire the exact live occurrence only through authorized destructor or callback retirement.
     pub fn retireResource(peer: *Peer, id: Id, stamp: u64) !void {
         const live = peer.resource(id) orelse return error.InvalidResource;
         if (id == .display or live.stamp != stamp or peer.terminal) return error.InvalidResource;
@@ -1119,6 +1266,8 @@ pub const Peer = struct {
                 if (registry.interface != &wl.Registry.interface) return peer.refuse(object, 0, "unknown registry");
                 try peer.retire(destroy.registry);
             },
+            // zig-audit: acknowledge unreachable
+            // reason: Generated wl.Fixes.Request exposes only destroy and destroy_registry; typed conversion rejects unknown opcodes before this switch.
             else => unreachable,
         }
     }
