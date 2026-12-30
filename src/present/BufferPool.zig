@@ -367,12 +367,13 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     try pool.conn.setListener(params, &result, onParamsEvent);
     // Whatever happens, the params object is finished with, and `result`
     // must not be written after this frame is gone.
-    defer {
+    var params_pending = true;
+    errdefer if (params_pending) {
         // zig-audit: acknowledge empty_catch
         // reason: InvalidObject means this exact params listener is already absent; stack result must never be reused.
         pool.conn.clearListener(params) catch {};
-        params.destroy(s) catch {};
-    }
+        params.destroy(s) catch |err| pool.conn.abandon(err);
+    };
     const hi: u32 = @truncate(allocation.modifier >> 32);
     const lo: u32 = @truncate(allocation.modifier);
     for (allocation.planeSlice(), 0..) |plane, i| {
@@ -383,6 +384,17 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     // zig-audit: acknowledge discard
     // reason: Only the exact params result terminates this wait; unrelated callback counts are immaterial.
     while (result == .pending) _ = try pool.conn.dispatch();
+
+    // The terminal params reply has arrived. Retire the callback context
+    // before returning the buffer, even when request admission is refused.
+    // zig-audit: acknowledge empty_catch
+    // reason: InvalidObject means the exact params listener is already absent.
+    pool.conn.clearListener(params) catch {};
+    params_pending = false;
+    params.destroy(s) catch |err| {
+        pool.conn.abandon(err);
+        return err;
+    };
 
     const wl_buffer = switch (result) {
         // zig-audit: acknowledge unreachable
@@ -446,9 +458,9 @@ fn remove(pool: *BufferPool, b: *Buffer) void {
 
 /// Destroys `b`'s `wl_buffer`, unmaps it and frees it, leaving the list alone.
 fn free(pool: *BufferPool, b: *Buffer) void {
-    // A destructor request cannot fail for want of memory in a way worth
-    // reporting here: the session is gone if it does.
-    b.wl_buffer.destroy(pool.conn.requests()) catch {};
+    // If we cannot publish retirement, no more dispatch may occur through
+    // the connection before its canonical owner closes it.
+    b.wl_buffer.destroy(pool.conn.requests()) catch |err| pool.conn.abandon(err);
     switch (b.storage) {
         // zig-audit: acknowledge discard
         // reason: Retire the exact SHM mapping held in this buffer occurrence.

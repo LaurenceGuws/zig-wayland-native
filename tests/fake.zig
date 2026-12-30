@@ -32,10 +32,15 @@ pub const Pair = struct {
     server: Fd,
 
     pub fn init() !Pair {
+        return initWithLimits(.{});
+    }
+
+    /// Use a small explicit queue budget for local admission refusal tests.
+    pub fn initWithLimits(limits: protocol.Session.Limits) !Pair {
         var fds: [2]i32 = undefined;
         try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
         errdefer _ = linux.close(fds[1]);
-        const owner = try @import("client").TestOwner.fromFd(testing.allocator, testing.io, fds[0]);
+        const owner = try @import("client").TestOwner.fromFdWithLimits(testing.allocator, testing.io, fds[0], limits);
         return .{ .conn = owner.conn, .owner = owner, .server = fds[1] };
     }
 

@@ -25,15 +25,23 @@ const Setup = struct {
     presenter: *present.Presenter,
 
     fn init(s: *Setup, compositor_version: u32) !void {
-        s.p = try .init();
+        return s.initWithLimits(compositor_version, .{});
+    }
+
+    fn initWithLimits(s: *Setup, compositor_version: u32, limits: protocol.Session.Limits) !void {
+        s.p = try .initWithLimits(limits);
+        errdefer s.p.deinit();
         const session = s.p.conn.requests();
         const registry = try (wl.Display{ .id = .display, .stamp = (session).display().stamp }).getRegistry(session);
         s.wl_shm = try registry.bind(session, 1, wl.Shm, 1);
         const compositor = try registry.bind(session, 2, wl.Compositor, compositor_version);
         s.surface = try compositor.createSurface(session);
         s.shm = try .create(testing.allocator, s.p.conn, s.wl_shm);
+        errdefer s.shm.destroy();
         s.pool = try .create(testing.allocator, s.p.conn, s.shm, .{});
+        errdefer s.pool.destroy();
         s.presenter = try .create(testing.allocator, s.p.conn, s.surface);
+        errdefer s.presenter.destroy();
         try s.p.conn.flush();
         try s.p.drain();
     }
@@ -293,4 +301,46 @@ test "frame callbacks pace the presenter" {
     while (!s.presenter.ready()) _ = try s.p.conn.dispatch();
     try testing.expectEqual(@as(?u32, 4242), seen.time);
     try testing.expectEqual(@as(?u32, 4242), s.presenter.last_frame_time);
+}
+
+test "unpublishable buffer retirement closes connection admission" {
+    var s: Setup = undefined;
+    try s.initWithLimits(6, .{ .outgoing_bytes = 128 });
+    defer {
+        s.presenter.destroy();
+        s.shm.destroy();
+        s.p.deinit();
+    }
+    const buffer = (try s.pool.acquire(8, 8, .xrgb8888)).?;
+    try testing.expectEqual(present.Buffer.State.acquired, buffer.state);
+    for (0..16) |_| try s.surface.commit(s.p.conn.requests());
+    try testing.expectEqual(@as(usize, 128), s.p.conn.pendingCounts().bytes);
+    s.pool.destroy();
+    try testing.expect(s.p.conn.failure().? == error.CapacityExceeded);
+    try testing.expectError(error.ConnectionFailed, s.p.conn.dispatch());
+}
+
+test "invalid presentation geometry is refused before any request" {
+    for ([_]u32{ 3, 6 }) |version| {
+        var s: Setup = undefined;
+        try s.init(version);
+        defer s.deinit();
+        const b = (try s.pool.acquire(8, 8, .xrgb8888)).?;
+        const before = s.p.conn.pendingCounts();
+        for ([_]i32{ 0, -1 }) |scale| {
+            try testing.expectError(error.InvalidGeometry, s.presenter.present(b, .{ .scale = scale }));
+            try testing.expectEqual(before, s.p.conn.pendingCounts());
+            try testing.expect(s.presenter.ready());
+            try testing.expectEqual(@as(i32, 1), s.presenter.scale);
+            try testing.expectEqual(present.Buffer.State.acquired, b.state);
+        }
+        if (version < 4) {
+            try testing.expectError(error.InvalidGeometry, s.presenter.present(b, .{ .damage = &.{.{ .x = std.math.maxInt(i32), .y = 0, .width = 1, .height = 1 }} }));
+            try testing.expectEqual(before, s.p.conn.pendingCounts());
+            try testing.expect(s.presenter.ready());
+            try testing.expectEqual(present.Buffer.State.acquired, b.state);
+        }
+        try s.presenter.present(b, .{});
+        try testing.expectEqual(present.Buffer.State.busy, b.state);
+    }
 }

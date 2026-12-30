@@ -78,7 +78,12 @@ const Setup = struct {
     dmabuf: *present.Dmabuf,
 
     fn init(s: *Setup, version: u32) !void {
-        s.p = try .init();
+        return s.initWithLimits(version, .{});
+    }
+
+    fn initWithLimits(s: *Setup, version: u32, limits: protocol.Session.Limits) !void {
+        s.p = try .initWithLimits(limits);
+        errdefer s.p.deinit();
         const session = s.p.conn.requests();
         const registry = try (wl.Display{ .id = .display, .stamp = (session).display().stamp }).getRegistry(session);
         s.object = try registry.bind(session, 1, zwp.LinuxDmabufV1, version);
@@ -86,6 +91,7 @@ const Setup = struct {
         s.surface = try compositor.createSurface(session);
         s.manager = try registry.bind(session, 3, wp.LinuxDrmSyncobjManagerV1, 1);
         s.dmabuf = try .create(testing.allocator, s.p.conn, s.object);
+        errdefer s.dmabuf.destroy();
         try s.p.conn.flush();
         try s.p.drain();
     }
@@ -466,4 +472,31 @@ test "the surface feedback is its own object" {
     while (f.generation == 0) _ = try s.p.conn.dispatch();
     try testing.expect(f.tranches.items[0].scanout);
     try testing.expect(!s.dmabuf.supports(.xrgb8888));
+}
+
+test "unpublishable feedback retirement closes connection admission" {
+    var s: Setup = undefined;
+    try s.initWithLimits(4, .{ .outgoing_bytes = 256 });
+    defer s.p.deinit();
+    for (0..32) |_| try s.surface.commit(s.p.conn.requests());
+    try testing.expectEqual(@as(usize, 256), s.p.conn.pendingCounts().bytes);
+    s.dmabuf.destroy();
+    try testing.expect(s.p.conn.failure().? == error.CapacityExceeded);
+    try testing.expectError(error.ConnectionFailed, s.p.conn.dispatch());
+}
+
+test "unpublishable explicit sync retirement closes connection admission" {
+    var s: Setup = undefined;
+    try s.initWithLimits(4, .{ .outgoing_bytes = 256 });
+    defer s.deinit();
+    const presenter: *present.Presenter = try .create(testing.allocator, s.p.conn, s.surface);
+    defer presenter.destroy();
+    try presenter.enableExplicitSync(.init(s.p.conn, s.manager));
+    try s.p.conn.flush();
+    try s.p.drain();
+    for (0..32) |_| try s.surface.commit(s.p.conn.requests());
+    try testing.expectEqual(@as(usize, 256), s.p.conn.pendingCounts().bytes);
+    presenter.disableExplicitSync();
+    try testing.expect(s.p.conn.failure().? == error.CapacityExceeded);
+    try testing.expectError(error.ConnectionFailed, s.p.conn.dispatch());
 }

@@ -92,6 +92,8 @@ pub const PresentError = Connection.IoError || Session.RequestError || error{
     /// The acquire point is not before the release point on the same
     /// timeline; the protocol would end the connection over it.
     ConflictingSyncPoints,
+    /// A nonpositive buffer scale or an unrepresentable legacy damage rectangle.
+    InvalidGeometry,
 };
 
 /// A presenter for `surface`. `conn` must stay where it is for as long as
@@ -128,7 +130,7 @@ fn enableExplicitSyncImpl(p: *Presenter, syncobj: Syncobj) Session.RequestError!
 /// once more for buffers presented after this.
 pub fn disableExplicitSync(p: *Presenter) void {
     if (bindings.has_syncobj) {
-        if (p.sync_surface) |sync| sync.destroy(p.conn.requests()) catch {};
+        if (p.sync_surface) |sync| sync.destroy(p.conn.requests()) catch |err| p.conn.abandon(err);
     }
     p.sync_surface = null;
 }
@@ -158,6 +160,16 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
         } else if (options.sync != null) return error.ExplicitSyncNotEnabled;
     }
 
+    const scale = options.scale orelse p.scale;
+    if (scale <= 0) return error.InvalidGeometry;
+    const whole: [1]Rect = .{.{ .x = 0, .y = 0, .width = @intCast(buffer.width), .height = @intCast(buffer.height) }};
+    const damage = options.damage orelse &whole;
+    if (version < 4) for (damage) |r| {
+        // zig-audit: acknowledge discard
+        // reason: Preflight every conversion before publishing any part of the commit.
+        _ = try surfaceDamage(r, scale);
+    };
+
     if (p.frame == null) {
         const cb = try p.surface.frame(s);
         // zig-audit: acknowledge catch_unreachable
@@ -168,24 +180,19 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
 
     try p.surface.attach(s, buffer.wl_buffer, 0, 0);
 
-    const scale = options.scale orelse p.scale;
     if (scale != p.scale) {
         try p.surface.setBufferScale(s, scale);
         p.scale = scale;
     }
 
-    const whole: [1]Rect = .{.{ .x = 0, .y = 0, .width = @intCast(buffer.width), .height = @intCast(buffer.height) }};
-    for (options.damage orelse &whole) |r| {
+    for (damage) |r| {
         if (version >= 4) {
             try p.surface.damageBuffer(s, r.x, r.y, r.width, r.height);
         } else {
             // Before version 4 there is only damage in surface coordinates,
             // which a scaled buffer has to be divided into, rounding outward.
-            const x0 = @divFloor(r.x, scale);
-            const y0 = @divFloor(r.y, scale);
-            const x1 = std.math.divCeil(i32, r.x + r.width, scale) catch unreachable;
-            const y1 = std.math.divCeil(i32, r.y + r.height, scale) catch unreachable;
-            try p.surface.damage(s, x0, y0, x1 - x0, y1 - y0);
+            const converted = try surfaceDamage(r, scale);
+            try p.surface.damage(s, converted.x, converted.y, converted.width, converted.height);
         }
     }
 
@@ -201,6 +208,16 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
     buffer.state = .busy;
     buffer.explicit_release = p.sync_surface != null;
     try p.conn.flush();
+}
+
+fn surfaceDamage(r: Rect, scale: i32) error{InvalidGeometry}!Rect {
+    const x0 = @divFloor(r.x, scale);
+    const y0 = @divFloor(r.y, scale);
+    const right = std.math.add(i32, r.x, r.width) catch return error.InvalidGeometry;
+    const bottom = std.math.add(i32, r.y, r.height) catch return error.InvalidGeometry;
+    const x1 = std.math.divCeil(i32, right, scale) catch return error.InvalidGeometry;
+    const y1 = std.math.divCeil(i32, bottom, scale) catch return error.InvalidGeometry;
+    return .{ .x = x0, .y = y0, .width = std.math.sub(i32, x1, x0) catch return error.InvalidGeometry, .height = std.math.sub(i32, y1, y0) catch return error.InvalidGeometry };
 }
 
 fn onFrameEvent(p: *Presenter, _: *Connection, _: wl.Callback, event: wl.Callback.Event) void {
