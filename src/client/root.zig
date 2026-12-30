@@ -20,14 +20,23 @@
 //! ```
 
 const connection = @import("Connection.zig");
+/// Non-owning opaque connection borrow, valid only while its owner is live.
 pub const Connection = connection.Connection;
+/// Caller-owned bounded domain for stable descriptor and connection claims.
 pub const Domain = connection.Domain;
+/// Original stable slot owning at most one client connection.
 pub const Owner = connection.Owner;
+/// Caller-owned readiness helpers using absolute monotonic deadlines.
 pub const wait = @import("wait.zig");
+/// Low-level Linux Unix socket transport shared with the server.
 pub const socket = @import("socket");
+/// Stable claim and descriptor custody types shared by connection owners.
 pub const claims = @import("domain.zig");
+/// Heap-owned fixture convenience only available to test builds.
 pub const TestOwner = if (@import("builtin").is_test) @import("test_owner.zig") else struct {};
 
 test {
+    // zig-audit: acknowledge discard
+    // reason: Collect the client connection module and its tests through the public root.
     _ = Connection;
 }

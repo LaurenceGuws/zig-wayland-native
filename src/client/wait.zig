@@ -2,9 +2,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 
+/// Unexpected Linux clock or readiness syscall failure.
 pub const Error = error{Unexpected};
+/// Result of one readiness wait without retrying an interruption.
 pub const Result = enum { ready, timeout, interrupted };
 
+/// Read the monotonic clock used by absolute readiness deadlines.
 pub fn nowNs() Error!u64 {
     var ts: linux.timespec = undefined;
     if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return error.Unexpected;
