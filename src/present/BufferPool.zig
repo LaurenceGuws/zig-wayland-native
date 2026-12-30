@@ -61,8 +61,11 @@ options: Options,
 buffers: std.ArrayList(*Buffer) = .empty,
 /// What the dma-buf allocator returned when `acquire` last failed with
 /// `error.AllocationFailed`.
+// zig-audit: acknowledge anyerror
+// reason: Retain the exact caller allocator error for inspection after AllocationFailed.
 allocator_error: ?anyerror = null,
 
+/// The backing owner borrowed by this pool for its entire lifetime.
 pub const Backing = union(enum) {
     shm: *Shm,
     dmabuf: if (bindings.has_dmabuf) DmabufBacking else void,
@@ -73,6 +76,7 @@ const DmabufBacking = if (bindings.has_dmabuf) struct {
     allocator: Dmabuf.BufferAllocator,
 } else void;
 
+/// Limits on the current buffer shape, independent of stale retained buffers.
 pub const Options = struct {
     /// How many buffers of the current shape may exist at once. Two is the
     /// least that lets drawing overlap with the compositor reading; three
@@ -97,6 +101,7 @@ pub const Buffer = struct {
     explicit_release: bool = false,
     storage: Storage,
 
+    /// Availability to the caller and compositor for this exact buffer.
     pub const State = enum { free, acquired, busy };
 
     /// What the buffer's pixels live in.
@@ -105,6 +110,8 @@ pub const Buffer = struct {
         /// The allocator's handle, and what it allocated. No CPU mapping:
         /// the pixels are wherever the allocator put them.
         dmabuf: struct {
+            // zig-audit: acknowledge anyopaque
+            // reason: Opaque allocation identity is returned only to the allocator that supplied it.
             handle: ?*anyopaque,
             modifier: u64,
             planes: [4]Plane,
@@ -112,6 +119,7 @@ pub const Buffer = struct {
         },
     };
 
+    /// Borrowed GPU plane descriptor and byte geometry.
     pub const Plane = struct {
         fd: std.posix.fd_t,
         offset: u32,
@@ -198,11 +206,15 @@ pub fn destroy(pool: *BufferPool) void {
 ///
 /// The buffer is the caller's until it is presented or given back with
 /// `cancel`.
+// zig-audit: acknowledge anyerror
+// reason: DMA-BUF acquisition dispatches existing listeners; their callback errors propagate.
 pub fn acquire(pool: *BufferPool, width: u32, height: u32, format: Format) anyerror!?*Buffer {
     switch (pool.backing) {
         .shm => |shm| if (format.bytesPerPixel() == null or !shm.supports(format)) return error.UnsupportedFormat,
         .dmabuf => |d| if (bindings.has_dmabuf) {
             if (!d.dmabuf.supports(format)) return error.UnsupportedFormat;
+            // zig-audit: acknowledge unreachable
+            // reason: A build without DMA-BUF bindings has no public DMA-BUF pool constructor.
         } else unreachable,
     }
     if (width == 0 or height == 0 or width > std.math.maxInt(i32) or height > std.math.maxInt(i32))
@@ -218,6 +230,8 @@ pub fn acquire(pool: *BufferPool, width: u32, height: u32, format: Format) anyer
         }
         if (b.state == .free) {
             pool.free(b);
+            // zig-audit: acknowledge discard
+            // reason: The exact stale buffer was just retired; the list removal only drops its pointer.
             _ = pool.buffers.swapRemove(i);
         } else {
             b.stale = true;
@@ -239,6 +253,8 @@ pub fn acquire(pool: *BufferPool, width: u32, height: u32, format: Format) anyer
     try pool.buffers.ensureUnusedCapacity(pool.gpa, 1);
     const b = switch (pool.backing) {
         .shm => |shm| try pool.allocateShm(shm, width, height, format),
+        // zig-audit: acknowledge unreachable
+        // reason: Only createDmabufImpl selects this backing and it is unavailable without bindings.
         .dmabuf => |d| if (bindings.has_dmabuf) try pool.allocateDmabuf(d, width, height, format) else unreachable,
     };
     // Dispatching for a dma-buf may have run listeners that took buffers out
@@ -284,16 +300,24 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     var fd: linux.fd_t = @intCast(rc);
     defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: The fd remains locally owned unless a successful move clears it; never retry close.
         _ = linux.close(fd);
     };
     if (linux.errno(linux.ftruncate(fd, size)) != .SUCCESS) return error.SystemResources;
     // The compositor maps this too; sealing it against shrinking means no
     // client can make it read past the end. Best effort.
+    // zig-audit: acknowledge discard
+    // reason: The existing memfd seal policy is explicitly best effort; preserve it.
     _ = linux.fcntl(fd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK | linux.F.SEAL_SEAL);
 
     const mapped = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
     if (linux.errno(mapped) != .SUCCESS) return error.SystemResources;
+    // zig-audit: acknowledge ptr_from_int
+    // reason: Linux mmap result was checked immediately above; the kernel mapping is page-aligned.
     const memory = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..size];
+    // zig-audit: acknowledge discard
+    // reason: Retire the exact successful mapping when buffer creation subsequently fails.
     errdefer _ = linux.munmap(memory.ptr, memory.len);
 
     const b = try pool.gpa.create(Buffer);
@@ -320,6 +344,8 @@ fn allocateShm(pool: *BufferPool, shm: *Shm, width: u32, height: u32, format: Fo
 
 const ParamsResult = union(enum) { pending, created: wl.Buffer, failed };
 
+// zig-audit: acknowledge anyerror
+// reason: Dispatch while awaiting params resolution can surface any registered listener error.
 fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, format: Format) anyerror!*Buffer {
     const modifiers = try d.dmabuf.modifiers(pool.gpa, format);
     defer pool.gpa.free(modifiers);
@@ -342,6 +368,8 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     // Whatever happens, the params object is finished with, and `result`
     // must not be written after this frame is gone.
     defer {
+        // zig-audit: acknowledge empty_catch
+        // reason: InvalidObject means this exact params listener is already absent; stack result must never be reused.
         pool.conn.clearListener(params) catch {};
         params.destroy(s) catch {};
     }
@@ -352,9 +380,13 @@ fn allocateDmabuf(pool: *BufferPool, d: DmabufBacking, width: u32, height: u32, 
     }
     try params.create(s, @intCast(width), @intCast(height), @backingInt(format), .{});
     try pool.conn.flush();
+    // zig-audit: acknowledge discard
+    // reason: Only the exact params result terminates this wait; unrelated callback counts are immaterial.
     while (result == .pending) _ = try pool.conn.dispatch();
 
     const wl_buffer = switch (result) {
+        // zig-audit: acknowledge unreachable
+        // reason: The dispatch loop above exits only after the listener replaces pending.
         .pending => unreachable,
         .failed => return error.BufferCreationFailed,
         .created => |buffer| buffer,
@@ -406,6 +438,8 @@ fn onBufferEvent(b: *Buffer, _: *Connection, _: wl.Buffer, event: wl.Buffer.Even
 /// Takes `b` out of the list and frees it.
 fn remove(pool: *BufferPool, b: *Buffer) void {
     const i = std.mem.findScalar(*Buffer, pool.buffers.items, b).?;
+    // zig-audit: acknowledge discard
+    // reason: The exact found pointer is still held as b and is freed immediately below.
     _ = pool.buffers.swapRemove(i);
     pool.free(b);
 }
@@ -416,10 +450,14 @@ fn free(pool: *BufferPool, b: *Buffer) void {
     // reporting here: the session is gone if it does.
     b.wl_buffer.destroy(pool.conn.requests()) catch {};
     switch (b.storage) {
+        // zig-audit: acknowledge discard
+        // reason: Retire the exact SHM mapping held in this buffer occurrence.
         .shm => |shm| _ = linux.munmap(shm.memory.ptr, shm.memory.len),
         .dmabuf => |dmabuf| if (bindings.has_dmabuf) {
             const allocator = pool.backing.dmabuf.allocator;
             allocator.free(allocator.context, dmabuf.handle);
+            // zig-audit: acknowledge unreachable
+            // reason: No DMA-BUF pool can be constructed without the compile-time bindings.
         } else unreachable,
     }
     pool.gpa.destroy(b);

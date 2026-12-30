@@ -262,8 +262,6 @@ const FakeGpu = struct {
         // zig-audit: acknowledge align_cast
         // reason: That concrete object retains its declared alignment.
         const g: *FakeGpu = @ptrCast(@alignCast(context.?));
-        // zig-audit: acknowledge debug_assert
-        // reason: The fixture creates only nonzero tokens, so null retirement is a contract violation.
         std.debug.assert(handle != null);
         g.freed += 1;
     }

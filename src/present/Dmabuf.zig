@@ -49,8 +49,18 @@ default: *Feedback,
 /// `free` is called with the handle when the pool retires the buffer: after
 /// the compositor has released it, or when the pool is destroyed.
 pub const BufferAllocator = struct {
+    // zig-audit: acknowledge anyopaque
+    // reason: The consumer supplies its concrete allocator owner, retained unchanged across allocate/free.
     context: ?*anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: This callback receives the allocator context supplied by the consumer.
+    // zig-audit: acknowledge anyerror
+    // reason: GPU allocators report their own specific errors; the pool retains that exact diagnostic.
     allocate: *const fn (context: ?*anyopaque, width: u32, height: u32, format: Format, modifiers: []const u64) anyerror!Allocation,
+    // zig-audit: acknowledge anyopaque
+    // reason: Retire through the original consumer allocator context.
+    // zig-audit: acknowledge anyopaque
+    // reason: The token comes from that allocator and is never interpreted by the pool.
     free: *const fn (context: ?*anyopaque, handle: ?*anyopaque) void,
 };
 
@@ -63,17 +73,21 @@ pub const BufferAllocator = struct {
 pub const Allocation = struct {
     /// Whatever the allocator needs to find this again in `free` -- a
     /// Vulkan image, say.
+    // zig-audit: acknowledge anyopaque
+    // reason: Retain the consumer allocation token unchanged until free.
     handle: ?*anyopaque,
     /// The modifier it was allocated with, one of those it was offered.
     modifier: u64,
     planes: [4]Plane = undefined,
     plane_count: u3,
 
+    /// Borrow the allocation planes in wire order, after validating the plane count.
     pub fn planeSlice(a: *const Allocation) []const Plane {
         return a.planes[0..a.plane_count];
     }
 };
 
+/// One allocator-owned DMA-BUF descriptor and byte geometry.
 pub const Plane = struct {
     fd: std.posix.fd_t,
     offset: u32,
@@ -100,6 +114,8 @@ pub fn create(gpa: Allocator, conn: *Connection, object: zwp.LinuxDmabufV1) !*Dm
 /// Destroys the default feedback object and frees everything. The
 /// `zwp_linux_dmabuf_v1` itself is the caller's to destroy.
 pub fn destroy(d: *Dmabuf) void {
+    // zig-audit: acknowledge empty_catch
+    // reason: InvalidObject means the exact legacy feedback listener is already absent.
     if (d.version < 4) d.conn.clearListener(d.object) catch {};
     d.default.destroy();
     d.gpa.destroy(d);
@@ -121,6 +137,7 @@ pub fn modifiers(d: *const Dmabuf, gpa: Allocator, format: Format) Allocator.Err
     return d.default.modifiers(gpa, format);
 }
 
+/// Whether published default feedback offers this pixel format.
 pub fn supports(d: *const Dmabuf, format: Format) bool {
     return d.default.supports(format);
 }

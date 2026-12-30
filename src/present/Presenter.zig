@@ -47,8 +47,13 @@ on_frame: ?Hook = null,
 /// one.
 sync_surface: ?SyncSurface = null,
 
+/// Caller-owned callback for the compositor frame timestamp.
 pub const Hook = struct {
+    // zig-audit: acknowledge anyopaque
+    // reason: Caller-owned frame notification context retained unchanged.
     context: ?*anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: Frame callback receives the exact context supplied by its caller.
     call: *const fn (context: ?*anyopaque, time: u32) void,
 };
 
@@ -60,6 +65,7 @@ pub const Rect = struct {
     height: i32,
 };
 
+/// Damage, scale and optional explicit synchronization for one commit.
 pub const Options = struct {
     /// What changed since the last buffer presented on this surface, in
     /// buffer pixels. Null is the whole buffer.
@@ -74,6 +80,7 @@ pub const Options = struct {
     sync: ?(if (bindings.has_syncobj) Syncobj.Points else void) = null,
 };
 
+/// Transport, checked request and explicit synchronization admission failures.
 pub const PresentError = Connection.IoError || Session.RequestError || error{
     /// Explicit sync is on for this surface, and no points were given; the
     /// protocol would end the connection over it.
@@ -99,6 +106,8 @@ pub fn create(gpa: Allocator, conn: *Connection, surface: wl.Surface) Allocator.
 /// on it.
 pub fn destroy(p: *Presenter) void {
     // Abandon callback authority even when the peer retires it without done.
+    // zig-audit: acknowledge empty_catch
+    // reason: InvalidObject means the exact callback is already retired, so it cannot dispatch into this presenter.
     if (p.frame) |cb| p.conn.retireCallback(cb) catch {};
     p.disableExplicitSync();
     p.gpa.destroy(p);
@@ -151,6 +160,8 @@ pub fn present(p: *Presenter, buffer: *Buffer, options: Options) PresentError!vo
 
     if (p.frame == null) {
         const cb = try p.surface.frame(s);
+        // zig-audit: acknowledge catch_unreachable
+        // reason: frame just admitted the exact fresh callback and no dispatch occurred before listener binding.
         p.conn.setListener(cb, p, onFrameEvent) catch unreachable;
         p.frame = cb;
     }

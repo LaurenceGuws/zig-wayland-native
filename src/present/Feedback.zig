@@ -60,11 +60,13 @@ building: Building = .{},
 
 const FeedbackObject = if (bindings.has_dmabuf) protocols.zwp.LinuxDmabufFeedbackV1 else void;
 
+/// One accepted format and memory layout pair.
 pub const FormatModifier = struct {
     format: Format,
     modifier: u64,
 };
 
+/// An ordered group of accepted format/modifier pairs for one target.
 pub const Tranche = struct {
     /// The device buffers matching this tranche should be allocated on, as
     /// a `dev_t`; null for a version 3 compositor's single tranche.
@@ -76,8 +78,13 @@ pub const Tranche = struct {
     pairs: []const FormatModifier,
 };
 
+/// Consumer callback after a complete feedback batch is published.
 pub const Hook = struct {
+    // zig-audit: acknowledge anyopaque
+    // reason: Caller-owned callback context retained unchanged until notification.
     context: ?*anyopaque,
+    // zig-audit: acknowledge anyopaque
+    // reason: Pass the exact caller context back, alongside this feedback object.
     call: *const fn (context: ?*anyopaque, feedback: *Feedback) void,
 };
 
@@ -164,6 +171,8 @@ const EventUnion = if (bindings.has_dmabuf) protocols.zwp.LinuxDmabufFeedbackV1.
 fn onEvent(f: *Feedback, _: *Connection, _: FeedbackObject, event: EventUnion) !void {
     switch (event) {
         .format_table => |t| {
+            // zig-audit: acknowledge discard
+            // reason: Retire the received ownership of the format-table fd on every exit.
             defer _ = linux.close(t.fd);
             try f.readTable(t.fd, t.size);
         },
@@ -217,7 +226,11 @@ fn readTable(f: *Feedback, fd: linux.fd_t, size: u32) !void {
     if (count > 0) {
         const mapped = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         if (linux.errno(mapped) != .SUCCESS) return error.FormatTableUnreadable;
+        // zig-audit: acknowledge ptr_from_int
+        // reason: Only a checked successful mmap return is converted to the exact bounded table slice.
         const bytes = @as([*]const u8, @ptrFromInt(mapped))[0..size];
+        // zig-audit: acknowledge discard
+        // reason: Unmap the exact temporary read-only table mapping after decoding entries.
         defer _ = linux.munmap(bytes.ptr, bytes.len);
         const endian = @import("builtin").cpu.arch.endian();
         for (table, 0..) |*entry, i| {
