@@ -85,6 +85,8 @@ test "formats are collected from wl_shm" {
     for ([_]u32{ 0, 1, present.Format.abgr8888.toShm(), 1 }) |f| {
         try s.p.send(s.wl_shm.id, &wl.Shm.interface, 0, &.{.{ .uint = f }}, &.{});
     }
+    // zig-audit: acknowledge discard
+    // reason: Wait for all three distinct announced formats; the callback count is not the oracle.
     while (s.shm.formats.items.len < 3) _ = try s.p.conn.dispatch();
     try testing.expectEqualSlices(present.Format, &.{ .argb8888, .xrgb8888, .abgr8888 }, s.shm.formats.items);
     try testing.expect(s.shm.supports(.abgr8888));
@@ -109,6 +111,8 @@ test "the pixels drawn are the pixels the compositor maps" {
     const sent = try s.p.requests(&fds);
     defer fake.freeRequests(sent);
     try testing.expectEqual(@as(usize, 1), fds.items.len);
+    // zig-audit: acknowledge discard
+    // reason: Retire the one compositor-side duplicate even if an assertion fails.
     defer _ = linux.close(fds.items[0]);
 
     // create_pool on wl_shm: new id, then the size; then create_buffer on
@@ -119,7 +123,11 @@ test "the pixels drawn are the pixels the compositor maps" {
 
     const mapped = linux.mmap(null, 256 * 32, .{ .READ = true }, .{ .TYPE = .SHARED }, fds.items[0], 0);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(mapped));
+    // zig-audit: acknowledge ptr_from_int
+    // reason: The raw mmap return was checked for Linux errno immediately above.
     const seen: [*]const u8 = @ptrFromInt(mapped);
+    // zig-audit: acknowledge discard
+    // reason: Retire the exact mapping established by the successful mmap above.
     defer _ = linux.munmap(seen, 256 * 32);
     try testing.expectEqual(@as(u8, 0xab), seen[0]);
     try testing.expectEqual(@as(u8, 0xab), seen[256 * 32 - 1]);
@@ -146,6 +154,8 @@ test "a buffer the compositor holds is never handed out" {
     try testing.expectEqual(@as(usize, 3), s.pool.count());
 
     try s.release(a);
+    // zig-audit: acknowledge discard
+    // reason: Wait for the exact busy buffer occurrence to be released.
     while (a.state != .free) _ = try s.p.conn.dispatch();
     try testing.expectEqual(a, (try s.pool.acquire(16, 16, .xrgb8888)).?);
 
@@ -179,6 +189,8 @@ test "a resize retires the old shape once the compositor lets go" {
     try testing.expectEqual(@as(u16, 0), sent.items[0].opcode);
 
     try s.release(a);
+    // zig-audit: acknowledge discard
+    // reason: Wait for retirement of the old shape; requests below verify the exact destructor.
     while (s.pool.count() > 1) _ = try s.p.conn.dispatch();
     try s.p.conn.flush();
     for (sent.items) |r| testing.allocator.free(r.words);
@@ -216,6 +228,8 @@ test "damage and scale reach the surface" {
     // buffer.
     try s.frameDone(1);
     try s.release(a);
+    // zig-audit: acknowledge discard
+    // reason: Wait for both frame callback and buffer release before the next paint.
     while (!s.presenter.ready() or a.state != .free) _ = try s.p.conn.dispatch();
     try s.p.drain();
     try s.presenter.present((try s.pool.acquire(40, 20, .xrgb8888)).?, .{ .scale = 2 });
@@ -250,7 +264,13 @@ test "frame callbacks pace the presenter" {
 
     const Seen = struct {
         time: ?u32 = null,
+        // zig-audit: acknowledge anyopaque
+        // reason: Match Presenter.Hook and bind the concrete Seen fixture below.
         fn onFrame(context: ?*anyopaque, time: u32) void {
+            // zig-audit: acknowledge ptr_cast
+            // reason: The sole hook registration below passes the exact Seen storage.
+            // zig-audit: acknowledge align_cast
+            // reason: The stack Seen value retains its declared alignment.
             const seen: *@This() = @ptrCast(@alignCast(context.?));
             seen.time = time;
         }
@@ -268,6 +288,8 @@ test "frame callbacks pace the presenter" {
     try testing.expectEqual(first, s.presenter.frame.?);
 
     try s.frameDone(4242);
+    // zig-audit: acknowledge discard
+    // reason: Wait for the frame callback, whose exact timestamp is asserted below.
     while (!s.presenter.ready()) _ = try s.p.conn.dispatch();
     try testing.expectEqual(@as(?u32, 4242), seen.time);
     try testing.expectEqual(@as(?u32, 4242), s.presenter.last_frame_time);

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 
+/// Open DRM fourcc enumeration, preserving unknown wire format codes.
 pub const Format = enum(u32) {
     /// `[31:0] A:R:G:B 8:8:8:8`, little endian. Always supported by `wl_shm`.
     argb8888 = fourcc("AR24"),
@@ -65,6 +66,7 @@ pub const Format = enum(u32) {
         };
     }
 
+    /// Print the fourcc bytes, substituting a question mark for nonprintable bytes.
     pub fn format(f: Format, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const code: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @backingInt(f)));
         for (code) |c| try w.writeByte(if (std.ascii.isPrint(c)) c else '?');

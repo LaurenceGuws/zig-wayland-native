@@ -51,6 +51,8 @@ const Fb = zwp.LinuxDmabufFeedbackV1;
 fn sendBatch(p: *fake.Pair, feedback: Fb, table: ?[]const present.Feedback.FormatModifier, tranches: []const struct { device: u64, scanout: bool, indices: []const u8 }) !void {
     if (table) |t| {
         const fd = try formatTable(t);
+        // zig-audit: acknowledge discard
+        // reason: Retire the sending side format-table descriptor after the kernel duplicates it.
         defer _ = linux.close(fd);
         try p.send(feedback.id, &Fb.interface, 1, &.{ .{ .fd = 0 }, .{ .uint = @intCast(t.len * 16) } }, &.{fd});
         const main = devT(0xe280);
@@ -106,6 +108,8 @@ const Setup = struct {
             // 99 is past the end of the table, and is dropped.
             .{ .device = 0xe281, .scanout = false, .indices = &indices(&.{ 0, 2, 99 }) },
         });
+        // zig-audit: acknowledge discard
+        // reason: Drive feedback until the initial completed batch is published.
         while (s.dmabuf.default.generation == 0) _ = try s.p.conn.dispatch();
     }
 };
@@ -117,7 +121,13 @@ test "the default feedback is read, and replaced whole by the next batch" {
 
     const Seen = struct {
         count: usize = 0,
+        // zig-audit: acknowledge anyopaque
+        // reason: Match the public hook ABI; registration below supplies Seen.
         fn onChange(context: ?*anyopaque, _: *present.Feedback) void {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Recover the exact Seen fixture registered by the test.
+            // zig-audit: acknowledge align_cast
+            // reason: The actual stack Seen preserves its declared alignment.
             const seen: *@This() = @ptrCast(@alignCast(context.?));
             seen.count += 1;
         }
@@ -146,6 +156,8 @@ test "the default feedback is read, and replaced whole by the next batch" {
     // A later batch may leave the table out, and the old one still holds.
     f.changed = false;
     try sendBatch(&s.p, f.object.?, null, &.{.{ .device = 0xe281, .scanout = false, .indices = &indices(&.{3}) }});
+    // zig-audit: acknowledge discard
+    // reason: Await the exact replacement generation before verifying changed feedback.
     while (f.generation < 2) _ = try s.p.conn.dispatch();
     try testing.expect(f.changed);
     try testing.expectEqual(@as(usize, 2), seen.count);
@@ -166,6 +178,8 @@ test "a version 3 compositor's modifier events, and no main device" {
     try s.p.send(s.object.id, &I, 0, &.{.{ .uint = @backingInt(Format.abgr8888) }}, &.{});
     try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @backingInt(Format.xrgb8888) }, .{ .uint = 0x0100_0000 }, .{ .uint = 1 } }, &.{});
     try s.p.send(s.object.id, &I, 1, &.{ .{ .uint = @backingInt(Format.xrgb8888) }, .{ .uint = 0 }, .{ .uint = 0 } }, &.{});
+    // zig-audit: acknowledge discard
+    // reason: Await both announced legacy modifiers before comparing their order.
     while (!s.dmabuf.supports(.xrgb8888) or (try countModifiers(s.dmabuf, .xrgb8888)) < 2) _ = try s.p.conn.dispatch();
 
     try testing.expectEqual(@as(?u64, null), s.dmabuf.mainDevice());
@@ -199,6 +213,8 @@ const FakeGpu = struct {
     }
 
     fn deinit(g: *FakeGpu) void {
+        // zig-audit: acknowledge discard
+        // reason: Retire the fake GPU-owned source descriptors once the pool is gone.
         for (g.fds) |fd| _ = linux.close(fd);
         g.offered.deinit(testing.allocator);
     }
@@ -207,15 +223,23 @@ const FakeGpu = struct {
         return .{ .context = g, .allocate = allocate, .free = free };
     }
 
-    fn allocate(context: ?*anyopaque, width: u32, height: u32, format: Format, modifiers: []const u64) anyerror!present.Dmabuf.Allocation {
-        _ = height;
-        _ = format;
+    // zig-audit: acknowledge anyopaque
+    // reason: Match the public allocation callback ABI; allocator() supplies FakeGpu.
+    // zig-audit: acknowledge anyerror
+    // reason: Match the allocator callback and propagate the exact synthetic allocation error.
+    fn allocate(context: ?*anyopaque, width: u32, _: u32, _: Format, modifiers: []const u64) anyerror!present.Dmabuf.Allocation {
+        // zig-audit: acknowledge ptr_cast
+        // reason: allocator() registers the exact FakeGpu object as context.
+        // zig-audit: acknowledge align_cast
+        // reason: That concrete object retains its declared alignment.
         const g: *FakeGpu = @ptrCast(@alignCast(context.?));
         if (g.refuse) return error.OutOfDeviceMemory;
         g.offered.clearRetainingCapacity();
         try g.offered.appendSlice(testing.allocator, modifiers);
         g.allocated += 1;
         return .{
+            // zig-audit: acknowledge ptr_from_int
+            // reason: Synthetic nonzero per-allocation token; no code dereferences it.
             .handle = @ptrFromInt(0x1000 + g.allocated),
             .modifier = modifiers[0],
             .planes = .{
@@ -228,8 +252,18 @@ const FakeGpu = struct {
         };
     }
 
+    // zig-audit: acknowledge anyopaque
+    // reason: Match the callback ABI for the registered FakeGpu and its opaque allocation token.
+    // zig-audit: acknowledge anyopaque
+    // reason: The token is never dereferenced by this fake allocator.
     fn free(context: ?*anyopaque, handle: ?*anyopaque) void {
+        // zig-audit: acknowledge ptr_cast
+        // reason: allocator() registers the exact FakeGpu object as context.
+        // zig-audit: acknowledge align_cast
+        // reason: That concrete object retains its declared alignment.
         const g: *FakeGpu = @ptrCast(@alignCast(context.?));
+        // zig-audit: acknowledge debug_assert
+        // reason: The fixture creates only nonzero tokens, so null retirement is a contract violation.
         std.debug.assert(handle != null);
         g.freed += 1;
     }
@@ -270,6 +304,8 @@ test "a dma-buf becomes a wl_buffer through the params object" {
 
     var fds: std.ArrayList(Fd) = .empty;
     defer {
+        // zig-audit: acknowledge discard
+        // reason: Retire all compositor-side descriptor duplicates captured from the wire.
         for (fds.items) |fd| _ = linux.close(fd);
         fds.deinit(testing.allocator);
     }
@@ -298,12 +334,15 @@ test "a dma-buf becomes a wl_buffer through the params object" {
     defer presenter.destroy();
     try presenter.present(buffer, .{});
     try s.p.send(new_buffer, &wl.Buffer.interface, 0, &.{}, &.{});
+    // zig-audit: acknowledge discard
+    // reason: Await the exact buffer release, not the count of dispatched messages.
     while (buffer.state != .free) _ = try s.p.conn.dispatch();
 
     fake.freeRequests(try s.p.requests(null));
     const next_params = try nextId(&s);
     try s.p.send(next_params, &zwp.LinuxBufferParamsV1.interface, 0, &.{.{ .new_id = @fromBackingInt(protocol.ObjectId.server_start + 1) }}, &.{});
-    _ = (try pool.acquire(128, 32, .xrgb8888)).?;
+    const resized = (try pool.acquire(128, 32, .xrgb8888)).?;
+    try testing.expectEqual(@as(u32, 128), resized.width);
     try testing.expectEqual(@as(usize, 1), gpu.freed);
     try testing.expectEqual(@as(usize, 1), pool.count());
 }
@@ -326,7 +365,7 @@ test "a refused dma-buf is an error to fall back from, and its memory is freed" 
 
     gpu.refuse = true;
     try testing.expectError(error.AllocationFailed, pool.acquire(64, 32, .xrgb8888));
-    try testing.expectEqual(@as(?anyerror, error.OutOfDeviceMemory), pool.allocator_error);
+    try testing.expect(pool.allocator_error.? == error.OutOfDeviceMemory);
 
     // A format the compositor never offered never reaches the allocator.
     try testing.expectError(error.UnsupportedFormat, pool.acquire(64, 32, .rgb565));
@@ -351,6 +390,8 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
 
     const syncobj: present.Syncobj = .init(s.p.conn, s.manager);
     const timeline_fd: Fd = @intCast(linux.memfd_create("timeline", linux.MFD.CLOEXEC));
+    // zig-audit: acknowledge discard
+    // reason: The timeline-import request duplicates this fixture descriptor; the original is ours.
     defer _ = linux.close(timeline_fd);
     const timeline = try syncobj.importTimeline(timeline_fd);
     const points: present.Syncobj.Points = .{
@@ -395,6 +436,8 @@ test "explicit sync: both points on every commit, dma-bufs only, released by han
 
     // wl_buffer.release means nothing now; `released` is what frees it.
     try s.p.send(new_buffer, &wl.Buffer.interface, 0, &.{}, &.{});
+    // zig-audit: acknowledge discard
+    // reason: Deliver the wire release before verifying explicit sync retains the busy buffer.
     _ = try s.p.conn.dispatch();
     try testing.expectEqual(present.Buffer.State.busy, buffer.state);
     pool.released(buffer);
@@ -420,6 +463,8 @@ test "the surface feedback is its own object" {
     try sendBatch(&s.p, f.object.?, &.{.{ .format = .xrgb8888, .modifier = present.modifier.linear }}, &.{
         .{ .device = 0xe280, .scanout = true, .indices = &indices(&.{0}) },
     });
+    // zig-audit: acknowledge discard
+    // reason: Await completed surface feedback before checking its independent tranche.
     while (f.generation == 0) _ = try s.p.conn.dispatch();
     try testing.expect(f.tranches.items[0].scanout);
     try testing.expect(!s.dmabuf.supports(.xrgb8888));

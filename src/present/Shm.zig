@@ -34,6 +34,8 @@ pub fn create(gpa: Allocator, conn: *Connection, shm: wl.Shm) !*Shm {
 
 /// Stops listening. The `wl_shm` itself is the caller's to release.
 pub fn destroy(s: *Shm) void {
+    // zig-audit: acknowledge empty_catch
+    // reason: InvalidObject means the caller already retired this exact listener occurrence.
     s.conn.clearListener(s.shm) catch {};
     s.formats.deinit(s.gpa);
     s.gpa.destroy(s);

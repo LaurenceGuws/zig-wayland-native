@@ -36,12 +36,19 @@
 const format = @import("format.zig");
 const bindings = @import("bindings.zig");
 
+/// The shared pixel format identity for SHM and dma-buf.
 pub const Format = format.Format;
+/// Construct a DRM fourcc from four characters.
 pub const fourcc = format.fourcc;
+/// Standard DRM modifier values understood without a driver.
 pub const modifier = format.modifier;
+/// Listener for shared-memory formats announced by the compositor.
 pub const Shm = @import("Shm.zig");
+/// Own reusable and retired buffers until their presentation release.
 pub const BufferPool = @import("BufferPool.zig");
+/// One buffer occurrence belonging to a pool.
 pub const Buffer = BufferPool.Buffer;
+/// Frame-paced surface attachment and damage submission.
 pub const Presenter = @import("Presenter.zig");
 
 /// Whether the bindings this module was built against have
@@ -54,11 +61,14 @@ pub const has_syncobj = bindings.has_syncobj;
 /// `zwp_linux_dmabuf_v1`: what the compositor accepts, and the allocator
 /// interface for buffers whose memory someone else allocates.
 pub const Dmabuf = @import("Dmabuf.zig");
+/// Published dma-buf format and device feedback.
 pub const Feedback = @import("Feedback.zig");
 /// `wp_linux_drm_syncobj_manager_v1`: explicit sync.
 pub const Syncobj = @import("Syncobj.zig");
 
 test {
+    // zig-audit: acknowledge discard
+    // reason: Collect the fourcc and SHM translation tests.
     _ = format;
 }
 

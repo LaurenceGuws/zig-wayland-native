@@ -46,6 +46,7 @@ pub fn importTimeline(s: Syncobj, fd: std.posix.fd_t) !Timeline {
     return .{ .object = object };
 }
 
+/// Typed Wayland timeline object for caller-owned synchronization points.
 pub const Timeline = struct {
     object: wp.LinuxDrmSyncobjTimelineV1,
 
