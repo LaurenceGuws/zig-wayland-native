@@ -76,11 +76,11 @@ const DmabufBacking = if (bindings.has_dmabuf) struct {
     allocator: Dmabuf.BufferAllocator,
 } else void;
 
-/// Limits on the current buffer shape, independent of stale retained buffers.
+/// Limits shared by all sizes and formats in one pool.
 pub const Options = struct {
-    /// How many buffers of the current shape may exist at once. Two is the
-    /// least that lets drawing overlap with the compositor reading; three
-    /// covers a compositor that holds on to the previous buffer for a frame.
+    /// Maximum live buffers, including stale ones awaiting release or cancel.
+    /// Use at least two if the compositor can hold one until its replacement
+    /// arrives. Three allows an additional frame in flight.
     max_buffers: u8 = 3,
 };
 
@@ -201,8 +201,9 @@ pub fn destroy(pool: *BufferPool) void {
 }
 
 /// A buffer of `width` by `height` in `format` that the compositor is not
-/// using, or null if every buffer is busy and no more may be made. What it
-/// holds is whatever was last drawn in it, or zeros if it is new.
+/// using, or null if the pool is full and none are free. Retry after release
+/// or cancellation. Resizing does not grant additional slots.
+/// Reused buffers retain their previous contents; new SHM buffers start zeroed.
 ///
 /// The buffer is the caller's until it is presented or given back with
 /// `cancel`.
@@ -239,16 +240,13 @@ pub fn acquire(pool: *BufferPool, width: u32, height: u32, format: Format) anyer
         }
     }
 
-    var current: usize = 0;
     for (pool.buffers.items) |b| {
-        if (b.stale) continue;
-        if (b.state == .free) {
-            b.state = .acquired;
-            return b;
-        }
-        current += 1;
+        if (b.state != .free) continue;
+        std.debug.assert(!b.stale);
+        b.state = .acquired;
+        return b;
     }
-    if (current >= pool.options.max_buffers) return null;
+    if (pool.count() >= pool.options.max_buffers) return null;
 
     try pool.buffers.ensureUnusedCapacity(pool.gpa, 1);
     const b = switch (pool.backing) {

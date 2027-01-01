@@ -298,9 +298,11 @@ while (running) {
 ```
 
 - `BufferPool.acquire` hands out a buffer the compositor is not using, or
-  null when every buffer is busy and `Options.max_buffers` (three) are made.
-  Asking for another size or format is a resize: free buffers of the old
-  shape are destroyed, busy ones when the compositor releases them.
+  null when none are free at the pool-wide `Options.max_buffers` limit
+  (default three). Resizing destroys free buffers of the old shape. Old
+  buffers still in use count against the limit until released by the
+  compositor or cancelled by the caller. Retry acquisition after either.
+  Allow at least two slots if the compositor holds a buffer until replaced.
 - `Presenter.present` attaches, sets the buffer scale when it changes,
   damages with `damage_buffer` (or `damage` in surface coordinates before
   `wl_surface` version 4), commits, and flushes. `ready` is false until the

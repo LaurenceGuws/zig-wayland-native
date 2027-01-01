@@ -208,6 +208,49 @@ test "a resize retires the old shape once the compositor lets go" {
     try testing.expectEqual(@as(u16, 0), destroyed[0].opcode);
 }
 
+test "resize pressure counts every mapping until its compositor release" {
+    var s: Setup = undefined;
+    try s.init(6);
+    defer s.deinit();
+
+    // Alternate 4 and 8 MiB without releasing any buffer, even on returning
+    // to a previous shape. Only the first three presentations may proceed.
+    var first: ?*present.Buffer = null;
+    for (0..8) |i| {
+        const width: u32 = if (i % 2 == 0) 1024 else 2048;
+        const b = (try s.pool.acquire(width, 1024, .xrgb8888)) orelse continue;
+        if (first == null) first = b;
+        try s.presenter.present(b, .{});
+    }
+    var bytes: usize = 0;
+    for (s.pool.buffers.items) |b| bytes += b.pixels().len;
+    const held = s.pool.count();
+    errdefer std.debug.print("held {d} mappings, {d} bytes\n", .{ held, bytes });
+    try testing.expectEqual(@as(usize, 16 * 1024 * 1024), bytes);
+    try testing.expectEqual(@as(usize, 3), held);
+
+    try s.release(first.?);
+    try testing.expectEqual(@as(usize, 1), try s.p.conn.dispatch());
+    try testing.expectEqual(@as(usize, 2), s.pool.count());
+    const next = (try s.pool.acquire(2048, 1024, .xrgb8888)).?;
+    try s.presenter.present(next, .{});
+    try testing.expectEqual(@as(?*present.Buffer, null), try s.pool.acquire(1024, 1024, .xrgb8888));
+}
+
+test "a stale acquisition consumes its slot until cancelled" {
+    var s: Setup = undefined;
+    try s.init(6);
+    defer s.deinit();
+
+    const pool: *present.BufferPool = try .create(testing.allocator, s.p.conn, s.shm, .{ .max_buffers = 1 });
+    defer pool.destroy();
+    const first = (try pool.acquire(16, 16, .xrgb8888)).?;
+    try testing.expectEqual(@as(?*present.Buffer, null), try pool.acquire(32, 16, .xrgb8888));
+    pool.cancel(first);
+    try testing.expectEqual(@as(usize, 0), pool.count());
+    try testing.expect((try pool.acquire(32, 16, .xrgb8888)) != null);
+}
+
 test "damage and scale reach the surface" {
     var s: Setup = undefined;
     try s.init(6);
