@@ -6,8 +6,10 @@ SPDX-License-Identifier: MIT
 
 # Contributing to zig-wayland-native
 
-Issues and pull requests go to the Tangled mirror,
-<https://tangled.org/jcollie.dev/zig-wayland-native>.
+For changes to [this maintained fork](https://github.com/LaurenceGuws/zig-wayland-native),
+review against its `main` branch. Use [upstream on Tangled](https://tangled.org/jcollie.dev/zig-wayland-native)
+for changes intended for the original project. See [UPSTREAM.md](UPSTREAM.md)
+for the comparison base and local checks.
 
 ## Setting up
 
@@ -57,7 +59,10 @@ consumer build dependency.
   is the command the build runs.
 - `src/protocol` is the wire protocol with no I/O. Anything that can be tested
   with byte slices is tested here.
-- `src/client` is the socket, and is Linux-only.
+- [`src/socket.zig`](src/socket.zig) checks Unix stream descriptors shared by
+  the Linux client and server. The caller retains cleanup until admission succeeds.
+- `src/client` owns client connections and dispatch; `src/server` owns the
+  connected peer and registry transport.
 - `src/present` is buffers and presentation, built against the consumer's
   bindings by `addPresent` in `build.zig`.
 - `tests/` holds the suites that drive the generated bindings and play the

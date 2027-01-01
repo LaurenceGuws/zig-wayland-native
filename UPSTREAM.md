@@ -1,6 +1,6 @@
 # Shared zig-wayland-native fork
 
-Origin: `https://tangled.org/jcollie.dev/zig-wayland-native` at commit
+Original package snapshot: `https://tangled.org/jcollie.dev/zig-wayland-native` at commit
 `3348c3af77a09ea1352dc4d71647148a7c2ae5aa`.
 Zig package hash: `wayland-0.2.0-cZMvVGnTBADxBjZ0pQy87Y0G28tXppXkOJTlLz75qxH7`.
 
@@ -12,14 +12,15 @@ instead of `std.posix.errno`. Zig 0.17 selects libc's errno convention for
 `std.posix` in a libc-linked executable. The raw syscall error representation
 is not the libc convention, so this is required for Wayspot's linked process.
 
-Upstream f94b84e52651949417f1c3cc150a03dd6efc7471 independently fixes raw Linux errno handling and adds a libc-linked test. This fork starts from that upstream revision, incorporating the complete reviewed Wattle transport changes from Wattle d59b58915840ff17e19f38f7b770071d2c6b5a4d. Preserve upstream history, notices, and tests. The Wattle additions retain their existing MIT copyright notices in LICENSES/MIT.txt. Keep consumer dependency pins immutable; do not modify Zig's package cache or depend on sibling checkouts.
+The fork’s comparison base, upstream `f94b84e52651949417f1c3cc150a03dd6efc7471`, independently fixes raw Linux errno handling and adds a libc-linked test. This fork starts from that upstream revision, incorporating the complete reviewed Wattle transport changes from Wattle d59b58915840ff17e19f38f7b770071d2c6b5a4d. Preserve upstream history, notices, and tests. The Wattle additions retain their existing MIT copyright notices in LICENSES/MIT.txt. Keep consumer dependency pins immutable; do not modify Zig's package cache or depend on sibling checkouts.
 
 The fork also carries changes for domain, connection and
 descriptor ownership, bounded readiness and cancellation, callback identity
 and protocol admission. Use the checked-in tree and its Git history to review
 the complete local changes against the upstream revision above. Before an
-update, requalify these contracts and the libc-linked syscall checks against
-the [Window package](../../README.md).
+update, run `zig build test` here. It exercises both server binding sets and
+the client with and without libc. See the [test graph](build.zig) and
+[contribution checks](CONTRIBUTING.md#before-sending-a-change).
 
 Wattle distribution integration marks the three external scanner inputs lazy
 without changing their URLs, hashes or versions. Zig 0.17 traverses nested

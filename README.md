@@ -28,8 +28,9 @@ against the consumer's own bindings.
 | --- | --- | --- |
 | `scanner` | [zxml][zxml] | Reads protocol XML into a model and renders Zig bindings from it |
 | `protocol` | the standard library | Encodes requests and decodes events, tracks which object each id names, and handles `wl_display.error` and `delete_id` — with no I/O at all |
-| `client` | `protocol` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
-| `server` | `protocol` and the consumer's bindings | Connected-peer display and registry transport. Linux only |
+| [`socket`](src/socket.zig) | the standard library | Checks connected Unix streams for both transports. The caller closes the descriptor if admission fails. Linux only |
+| `client` | `protocol`, `socket` | Finds and connects the socket, sends and receives with `SCM_RIGHTS`, and dispatches events to listeners. Linux only |
+| `server` | `protocol`, `socket` and the consumer's bindings | Connected-peer display and registry transport. Linux only |
 | `present` | `client` and the consumer's bindings | Buffers — in shared memory, or dma-bufs from a GPU allocator — that are never handed out while the compositor holds them; a presenter that puts them on a `wl_surface` at the pace of its frame callbacks, with explicit sync if asked; and linux-dmabuf feedback. Linux only |
 
 The bindings the scanner generates are one more module, built in the
