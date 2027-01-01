@@ -316,7 +316,7 @@ pub fn build(b: *std.Build) void {
     // -- tests ---------------------------------------------------------------
 
     const test_step = b.step("test", "Run tests");
-    const check_step = b.step("check", "Compile everything without running it");
+    const check_step = b.step("check", "Compile examples, docs server, module and server tests without running them");
     test_step.dependOn(&run_server_tests.step);
     check_step.dependOn(&server_tests.step);
     test_step.dependOn(&run_extended_server_tests.step);

@@ -291,6 +291,12 @@ test "exact native admission fault observes real no-memory and disconnects only 
             self.called = true;
         }
     };
+    const Survivor = struct {
+        done: usize = 0,
+        fn sync(self: *@This(), _: *client.Connection, _: wl.Callback, _: wl.Callback.Event) !void {
+            self.done += 1;
+        }
+    };
     var sequence: server.DisplaySequence = .{};
     var fds: [2]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
@@ -299,6 +305,13 @@ test "exact native admission fault observes real no-memory and disconnects only 
     defer _ = linux.close(fds[0]);
     var peer = try server.Peer.adopt(&fds[1], std.testing.allocator, &sequence, .{});
     defer peer.close();
+    var other: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &other));
+    var survivor = try server.Peer.adopt(&other[1], std.testing.allocator, &sequence, .{});
+    defer survivor.close();
+    const owner = try client.TestOwner.fromFd(std.testing.allocator, std.testing.io, other[0]);
+    defer owner.deinit();
+
     var observation: Observation = .{};
     peer.failAdmissionForTest(&wl.Registry.interface, 1);
     peer.observeNoMemoryForTest(&observation, Observation.notify);
@@ -310,6 +323,16 @@ test "exact native admission fault observes real no-memory and disconnects only 
     try std.testing.expect(peer.resource(@fromBackingInt(2)) == null);
     try peer.flushOutgoing();
     try std.testing.expectEqual(@as(i32, -1), peer.fd);
+
+    // The surviving peer must complete a new round trip on the same display.
+    const requests = owner.conn.requests();
+    const display: wl.Display = .{ .id = .display, .stamp = requests.display().stamp };
+    const callback = try display.sync(requests);
+    var receipt: Survivor = .{};
+    try owner.conn.setListener(callback, &receipt, Survivor.sync);
+    try pump(&survivor, owner.conn);
+    try std.testing.expectEqual(@as(usize, 1), receipt.done);
+    try std.testing.expect(survivor.connected());
 }
 
 test "native transport trace records queued done before exact retirement and delete" {
