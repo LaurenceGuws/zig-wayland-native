@@ -64,10 +64,23 @@ for _ in $(seq 100); do
   [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
   sleep 0.1
 done
-if ! ./zig-out/bin/globals | grep -q ' zwp_linux_dmabuf_v1 '; then
+if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
   echo "skipping the dma-buf stage: weston's GL renderer did not start here"
   exit 0
 fi
+
+# An absent protocol is optional. A failed probe is not evidence of absence.
+require_protocol_or_skip() {
+  local status=0
+  ./zig-out/bin/globals >"$runtime_dir/globals-$1.txt"
+  grep -F " $1 " "$runtime_dir/globals-$1.txt" >/dev/null || status=$?
+  case $status in
+    0) return 0 ;;
+    1) echo "skipping the $2 stage: compositor does not advertise $1"; exit 0 ;;
+    *) echo "failed to check $1" >&2; exit "$status" ;;
+  esac
+}
+require_protocol_or_skip zwp_linux_dmabuf_v1 dma-buf
 timeout 30 ./zig-out/bin/dmabuf --frames 10
 
 kill "$compositor"
@@ -85,8 +98,12 @@ XDG_RUNTIME_DIR=$sway_runtime_dir WLR_BACKENDS=headless WLR_RENDERER=gles2 \
 compositor=$!
 socket=
 for _ in $(seq 100); do
-  socket=$(ls "$sway_runtime_dir" 2>/dev/null | grep -m 1 '^wayland-[0-9]*$' || true)
-  [ -n "$socket" ] && [ -S "$sway_runtime_dir/$socket" ] && break
+  for candidate in "$sway_runtime_dir"/wayland-*; do
+    if [[ -S $candidate && ${candidate##*/} =~ ^wayland-[0-9]+$ ]]; then
+      socket=${candidate##*/}
+      break 2
+    fi
+  done
   sleep 0.1
 done
 if [ -z "$socket" ]; then
@@ -94,8 +111,5 @@ if [ -z "$socket" ]; then
   exit 0
 fi
 export XDG_RUNTIME_DIR=$sway_runtime_dir WAYLAND_DISPLAY=$socket
-if ! ./zig-out/bin/globals | grep -q ' wp_linux_drm_syncobj_manager_v1 '; then
-  echo "skipping the explicit sync stage: sway does not offer explicit sync here"
-  exit 0
-fi
+require_protocol_or_skip wp_linux_drm_syncobj_manager_v1 'explicit sync'
 timeout 30 ./zig-out/bin/dmabuf --explicit-sync --frames 60
